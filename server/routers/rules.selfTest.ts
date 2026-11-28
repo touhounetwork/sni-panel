@@ -56,7 +56,10 @@ export const selfTestRulesRouter = router({
       await requireRuleProtocolEnabled(rule);
       let hostId = rule.hostId;
       let runtimeRule: any = rule;
-      let message: string | null = JSON.stringify({ kind: "direct", ruleId: rule.id,
+      // The dispatch descriptor lives in requestMessage; message stays free for
+      // the Agent's result text.
+      let message: string | null = null;
+      let requestMessage: string | null = JSON.stringify({ kind: "direct", ruleId: rule.id,
         forwardType: rule.forwardType, sourcePort: rule.sourcePort,
         targetIp: rule.targetIp, targetPort: rule.targetPort, method: linkProbeMethodForRule(rule) });
       if ((rule as any).isForwardGroupTemplate && (rule as any).forwardGroupId) {
@@ -90,7 +93,7 @@ export const selfTestRulesRouter = router({
                 targetIp: snapshot.targetIp, targetPort: snapshot.targetPort, method: linkProbeMethodForRule(snapshot),
                 sourceLabel: sourceHost?.name || `主机 #${entryHostId}`, targetLabel: rule.name });
               const id = await db.createForwardTest({ruleId: rule.id, hostId: entryHostId, userId: rule.userId,
-                batchId, requestMessage, message: error || requestMessage, status: error ? "failed" : "pending",
+                batchId, requestMessage, message: error, status: error ? "failed" : "pending",
                 listenOk:false, targetReachable:false, forwardOk:false});
               if (!firstTestId) firstTestId = Number(id);
               if (!error) testHostIds.add(entryHostId);
@@ -139,7 +142,7 @@ export const selfTestRulesRouter = router({
                 listenOk: false,
                 targetReachable: false,
                 forwardOk: false,
-                message: probeMessage,
+                requestMessage: probeMessage,
                 batchId,
               });
               if (!firstTestId) firstTestId = Number(testId);
@@ -160,7 +163,7 @@ export const selfTestRulesRouter = router({
         const sourceHost = await db.getHostById(hostId);
         // Persist the selected listener/target at click time. Both Agent pull
         // paths must execute the same test even if failover occurs afterward.
-        message = JSON.stringify({
+        requestMessage = JSON.stringify({
           kind: "forward-group",
           groupId: selected.groupId,
           memberId: selected.memberId,
@@ -206,6 +209,7 @@ export const selfTestRulesRouter = router({
         listenOk: false,
         targetReachable: false,
         forwardOk: false,
+        requestMessage,
         message,
       });
       pushAgentRefresh(hostId, "forward-selftest", { urgent: true });

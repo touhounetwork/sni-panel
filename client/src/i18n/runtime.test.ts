@@ -40,6 +40,13 @@ test("language initialization, persistence and network/storage failures are safe
     assert.equal(translateNotificationText("__proto__"), "__proto__");
     assert.equal(translateNotificationText("Discord Token 校验失败 (HTTP 401)，原配置未修改"), "Discord token validation failed (HTTP 401). The previous configuration was kept.");
     assert.equal(translateNotificationText("Agent stderr: Discord Token 校验失败 (HTTP 401)，原配置未修改"), "Agent stderr: Discord Token 校验失败 (HTTP 401)，原配置未修改");
+    // 3.12 server messages: fixed text, embedded values and a nested reason.
+    assert.equal(translateNotificationText("反向隧道暂不支持 SNI 分流"), "Reverse tunnels do not support SNI routing yet");
+    assert.equal(translateNotificationText("GOST TLS 反向隧道需要将入口和出口 Agent 升级到 2.2.216 或更高版本"), "GOST TLS reverse tunnels require entry and exit Agents 2.2.216 or later");
+    assert.equal(translateNotificationText("无法迁移 SNI 分流规则 a (#1)、b (#2)：新入口 hk-1 的端口 443 已被占用"), "Cannot move SNI routing rules a (#1)、b (#2): Port 443 on the new entry hk-1 is already in use");
+    assert.equal(translateNotificationText("无法迁移转发规则 web (#7)：新入口 hk-1 的端口 8080 不可用"), "Cannot move forwarding rule web (#7): port 8080 on the new entry hk-1 is unavailable");
+    assert.equal(translateNotificationText("旧版备份的「双向」计费已按原扣量改为「单向（上下行）」：套餐 2 个，订阅 5 个"), "Two-way billing from the older backup was changed to One-way (Upload and download) with the same usage: 2 plans, 5 subscriptions");
+    assert.equal(translateNotificationText("Agent stderr: 新入口 hk-1 的端口 443 已被占用"), "Agent stderr: 新入口 hk-1 的端口 443 已被占用", "templates match whole messages only");
     for (const message of Object.values(PAYMENT_ERRORS)) {
       assert.equal(/\p{Script=Han}/u.test(translateErrorNotificationText(message)), false, message);
       assert.notEqual(translateErrorNotificationText(message), message);

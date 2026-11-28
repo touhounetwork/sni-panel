@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+## [3.12.0] - 2026-11-28
+
+Merges upstream ForwardX v2.3.301–v2.3.305 panel, server, Agent and FXP changes while keeping local SNI routing, billing and permission behavior.
+
+### Features and improvements
+
+- Host auto-discovery with one shared install command: every new machine gets its own Token and appears in the host list automatically. **Off by default**; an administrator enables it in "Add host" and can disable it or rotate the enrollment key. Manual Token creation and "Reset Token" remain.
+- Stream unlock checks on host cards (Netflix, Disney+, YouTube, TikTok, ChatGPT, Claude and more), shown separately for IPv4 / IPv6 with region and DNS unlock detection; administrators only.
+- Optional reverse connection for GOST TLS and ForwardX V2 tunnels (single entry and exit; the exit dials the entry), administrators only. Reverse tunnels cannot join forward groups or carry SNI rules.
+- All rules of a GOST tunnel, including SNI rule groups, share one exit relay on the tunnel listen port instead of a port per rule; existing rules migrate on sync.
+- Plans: multi-period purchases, renewal extends the subscription, multiple traffic add-ons, quarterly / half-year / yearly / two-year prices, optional self-renewal for administrator-assigned plans, and percentage or fixed payment fees shown at checkout. Balance top-ups credit the original amount.
+- New plan traffic mode "One-way (Upload and download)" (inbound + outbound once); "Two-way total" now counts both relay legs ((inbound + outbound) × 2). **On upgrade, existing two-way plans and subscriptions become "One-way (Upload and download)", so users are charged the same as before**; new plans default to it.
+- "Max connections" per user and entry host is enforced with nftables on the Agent. Shared SNI entry ports and splitter ports are excluded and stay limited per rule by the splitter; a port owned by several users is skipped.
+- Leaner Mimic install with a panel build cache: a kernel module uploaded by one host is served to other hosts **only after an administrator reviews its source Token and SHA-256 and approves it** in system settings. Entries cannot be overwritten and become invalid if their content changes. New `forwardx-mimic-repair.service` reinstalls the module after kernel upgrades.
+- Host renewal cost and currency, user search, expandable announcements with external images, active / expired subscription filters, and notification binding status in the sidebar.
+- Changing a tunnel's primary entry moves its ordinary and SNI routing rules to the new entry; SNI rules move together per shared entry port and the exit splitter is unchanged. A port conflict on the new entry rejects the whole change. "Recheck" when deleting the old host also repairs leftover rule references.
+- Editing one rule in a failover group syncs only that rule. Host failover groups still choose entries by entry health (ADR-0008) and do not wait for business-target probes.
+- Agent latency probes are deduplicated per target, live host traffic refreshes faster, native nftables inbound counters move to the forward hook, FXP keeps unrelated connections when one rule changes, a new ForwardX low-latency exit strategy, and finer link speed sampling.
+- Agent install and upgrade use a dedicated ForwardX Nginx and skip system packages when Nginx / OpenResty is already present.
+
+### Local behavior kept
+
+- Bandwidth caps stay shared per user / resource: with a 20 Mbps plan, two rules of one user together stay within 20 Mbps (upstream's independent per-rule caps are not adopted).
+- Registered hosts only need an enabled owner; Tokens not yet bound to a host must be issued by an enabled administrator.
+- SNI routing, 20–1000 rows per page, batch commands, post-install commands and unlimited topology sizes are unchanged.
+
+### Version and upgrade notes
+
+- Panel, Agent and ForwardX FXP runtime are `3.12.0`. Stream unlock checks, reverse tunnels, connection limits, Guard rate limit recovery and the nftables counter change need the Agent upgrade. Upgrading the Agent replaces FXP and restarts running SNI splitters once; upgrade in a maintenance window.
+- The panel migrates plan traffic modes once on upgrade. If the migration fails the database is marked unavailable and no traffic is charged with the new formula.
+
 ## [3.11.0] - 2026-11-15
 
 ### Features and improvements

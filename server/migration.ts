@@ -28,6 +28,7 @@ import { assertSafeOutboundUrl } from "./ssrf";
 import { maintainCurrentPostgresqlDatabase } from "./postgresqlMaintenance";
 import { maintainCurrentMysqlDatabase } from "./mysqlMaintenance";
 import { AGENT_VERSION, APP_VERSION } from "../shared/versions";
+import { convertLegacySnapshotPlanTrafficModes } from "./planTrafficModeMigration";
 import { AGENT_PANEL_MIGRATION_VERSION, isAgentVersionAtLeast } from "./agentRouteUtils";
 import { ensureTrafficStatBucketsBackfilled, ensureUserTrafficCountersBackfilled } from "./repositories/metricsRepository";
 import {
@@ -83,6 +84,8 @@ export interface MigrationImportResult {
   mode: "restore" | "incremental";
   partial: boolean;
   warnings: string[];
+  /** Informational messages about successful conversions; they never make an import partial. */
+  notices?: string[];
   insertedRows: number;
   updatedRows: number;
   reusedRows: number;
@@ -1920,6 +1923,8 @@ export async function importMigrationSnapshot(
     throw new Error("迁移数据格式无效");
   }
   await assertAffiliateImportSafe(snapshot.tables);
+  // Pre-3.12 backups store "both" with its old 1x meaning; convert them before import.
+  const legacyTrafficModes = convertLegacySnapshotPlanTrafficModes(snapshot);
 
   const existingData = await getPanelDataSummary({ useCache: false });
   const mode = existingData.hasExistingData ? "incremental" : "restore";
@@ -1931,6 +1936,12 @@ export async function importMigrationSnapshot(
   const reused: Record<string, number> = {};
   const skipped: Record<string, number> = {};
   const warnings: string[] = [];
+  // A successful conversion is informational. It must not mark the import as
+  // partial: online migration aborts the Agent takeover for any warning.
+  const notices: string[] = [];
+  if (legacyTrafficModes.plans || legacyTrafficModes.snapshots) {
+    notices.push(`旧版备份的「双向」计费已按原扣量改为「单向（上下行）」：套餐 ${legacyTrafficModes.plans} 个，订阅 ${legacyTrafficModes.snapshots} 个`);
+  }
   for (const table of MIGRATION_TABLES) maps[table] = new Map();
 
   // Removed members deliberately have no live row. Only a batch explicitly
@@ -2277,6 +2288,7 @@ export async function importMigrationSnapshot(
     mode,
     partial: criticalSkipped.length > 0 || warnings.length > 0,
     warnings,
+    ...(notices.length ? { notices } : {}),
     insertedRows,
     updatedRows,
     reusedRows,

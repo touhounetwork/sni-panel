@@ -288,6 +288,89 @@ test("ordinary host failover keeps DDNS when business targets fail or have no re
   finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
+test("host failover ignores pending rule sync and business probes while waiting for confirmation", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-host-pending-sync-"));
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import http from "node:http";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    import { mock } from "node:test";
+    const mod = file => import(pathToFileURL(path.join(process.cwd(), file)).href);
+    const runtime = await mod("server/dbRuntime.ts");
+    await runtime.connectDatabase({ type: "sqlite", sqlite: { path: process.env.FORWARDX_TEST_DB } });
+    await (await mod("server/dbSchema.ts")).ensureDatabaseSchema();
+    const groups = await mod("server/repositories/forwardGroupRepository.ts");
+    const settings = await mod("server/repositories/settingsRepository.ts");
+    const requests = [];
+    const provider = http.createServer((request, response) => {
+      let body = "";
+      request.on("data", chunk => { body += chunk; });
+      request.on("end", () => { requests.push(JSON.parse(body)); response.writeHead(204); response.end(); });
+    });
+    await new Promise(resolve => provider.listen(0, "127.0.0.1", resolve));
+    await settings.setSettings({ ddnsEnabled: "true", ddnsProvider: "webhook", ddnsWebhookUrl: "http://127.0.0.1:" + provider.address().port + "/ddns", ddnsWebhookMethod: "POST" });
+    mock.timers.enable({ apis: ["Date"], now: Math.floor(Date.now() / 1000) * 1000 });
+    const insert = (table, data) => runtime.executeRaw('INSERT INTO "' + table + '" (' + Object.keys(data).map(k => '"' + k + '"').join(',') + ') VALUES (' + Object.keys(data).map(() => '?').join(',') + ')', Object.values(data));
+    const seconds = () => Math.floor(Date.now() / 1000);
+    const state = () => groups.getForwardGroupById(10);
+    const members = () => runtime.queryRaw('SELECT * FROM forward_group_members WHERE groupId=10 ORDER BY id');
+    const evaluate = () => groups.runForwardGroupFailover(10, { skipRuleSync: true });
+    const advance = async value => {
+      mock.timers.tick(value * 1000);
+      await runtime.executeRaw('UPDATE hosts SET lastHeartbeat = ?', [seconds()]);
+    };
+    try {
+      await insert("users", { id: 1, username: "admin", password: "x", role: "admin", canAddRules: 1, manualCanAddRules: 1 });
+      for (const id of [1, 2]) {
+        await insert("hosts", { id, name: "entry-" + id, ip: "198.51.100." + id, ipv4: "198.51.100." + id, userId: 1, isOnline: 1, lastHeartbeat: seconds() });
+      }
+      await insert("forward_groups", { id: 10, name: "pending entries", groupType: "host", groupMode: "failover", domain: "pending.example.test", targetIp: "0.0.0.0", userId: 1, isEnabled: 1, failoverSeconds: 10, recoverSeconds: 20, autoFailback: 1 });
+      for (const id of [1, 2]) await insert("forward_group_members", { id: 100 + id, groupId: 10, memberType: "host", hostId: id, priority: id, isEnabled: 1 });
+      const rule = { name: "business", hostId: 1, sourcePort: 35300, targetIp: "203.0.113.10", targetPort: 443, forwardType: "nftables", protocol: "tcp", userId: 1, forwardGroupId: 10, isEnabled: 1 };
+      await insert("forward_rules", { ...rule, id: 1000, isForwardGroupTemplate: 1 });
+      for (const hostId of [1, 2]) await insert("forward_rules", { ...rule, id: 1000 + hostId, hostId, forwardGroupRuleId: 1000, forwardGroupMemberId: 100 + hostId, isRunning: 1 });
+      await evaluate();
+      assert.equal((await state()).activeMemberId, 101);
+      const published = requests.length;
+
+      // A dispatch marker (upstream 303 pendingRuleSync) on running children:
+      // member 101 reports a failed business probe newer than the marker,
+      // member 102 has no probe at all.
+      await groups.markForwardGroupRulesSyncPending([1001, 1002]);
+      await advance(1);
+      await insert("tcping_stats", { ruleId: 1001, hostId: 1, isTimeout: 1, healthStatus: "unhealthy", healthPending: 0, recordedAt: seconds() });
+      await evaluate();
+      let current = await state();
+      assert.equal(current.activeMemberId, 101, "an unhealthy business probe during confirmation must not exclude the entry");
+      assert.equal(current.lastStatus, "healthy");
+      assert.equal(current.lastDdnsValue, "198.51.100.1");
+      assert.ok((await members()).every(member => member.healthStatus === "healthy" && !member.failureSince), "missing or failed business probes are not entry failures");
+      assert.equal(requests.length, published, "pending confirmation must not block or rewrite DDNS");
+
+      // The upstream confirmation window (5 minutes) expiring without any new
+      // probe must not turn into an entry failure either.
+      await advance(330);
+      await evaluate();
+      current = await state();
+      assert.equal(current.activeMemberId, 101, "an expired sync confirmation window does not fail a host failover entry");
+      assert.equal(current.lastStatus, "healthy");
+      assert.ok((await members()).every(member => member.healthStatus === "healthy"), "no member waits on or fails from missing probes");
+
+      // Entry readiness is still enforced: a stopped local rule fails over.
+      await runtime.executeRaw('UPDATE forward_rules SET isRunning=0 WHERE id=1001');
+      await evaluate();
+      assert.equal((await state()).activeMemberId, 101, "the configured failure delay still applies");
+      await advance(11);
+      await evaluate();
+      assert.equal((await state()).activeMemberId, 102, "an entry whose own rule stopped still loses the group");
+      assert.deepEqual(requests.at(-1).values, ["198.51.100.2"]);
+    } finally { mock.timers.reset(); await runtime.closeDatabase(); await new Promise(resolve => provider.close(resolve)); }
+  `;
+  try { runIsolatedScript(directory, path.join(directory, "test.db"), "host-pending-sync", script); }
+  finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("ordinary host failover cannot skip recovery by restarting the panel", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-host-entry-restart-"));
   const database = path.join(directory, "test.db");

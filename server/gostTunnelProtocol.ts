@@ -42,26 +42,37 @@ export type GostTunnelRuleProtocolPlan = {
   exitTargetDialType: "tcp" | "udp" | null;
 };
 
+// The exit is a tunnel resource, not a rule resource. Keep its credentials
+// stable as rules are added/removed so the shared listener need not restart.
+// These credentials stay in managed Agent configs, never in user rule data.
+export function planGostTunnelExitRelay(input: {
+  tunnelId: number;
+  secretSeed: string;
+}): GostComponent {
+  const tunnelId = Math.max(0, Math.trunc(Number(input.tunnelId) || 0));
+  return relayComponent(
+    `fwx-exit-${tunnelId}`,
+    `forwardx-gost-exit-relay:v1|${String(input.secretSeed || "")}|${tunnelId}`,
+  );
+}
+
 export function planGostTunnelRuleProtocol(input: {
   protocol: unknown;
   tunnelId: number;
   ruleId: number;
   /**
-   * Identity to derive the relay credentials from, when it must not be tied to
-   * a single rule. SNI 分流组 share one entry listener, so every member has to
-   * agree on one credential that survives any one member being removed.
+   * Legacy per-rule identity. Credentials are now tunnel-level, so this no
+   * longer changes the plan; kept so existing callers compile unchanged.
    */
   ruleKey?: string;
   secretSeed: string;
 }): GostTunnelRuleProtocolPlan {
   const protocol = normalizeForwardRuleProtocol(input.protocol, "tcp");
   const tunnelId = Math.max(0, Math.trunc(Number(input.tunnelId) || 0));
-  const ruleId = Math.max(0, Math.trunc(Number(input.ruleId) || 0));
-  const ruleKey = String(input.ruleKey || "").trim() || String(ruleId);
-  const component = relayComponent(
-    `fwx-${tunnelId}-${ruleKey}`,
-    `forwardx-gost-relay:v1|${String(input.secretSeed || "")}|${tunnelId}|${ruleKey}`,
-  );
+  // Exit credentials are tunnel-level (shared exit listener). ruleId/ruleKey are
+  // still accepted so callers stay compatible; SNI 分流组 members naturally
+  // agree on one credential because it no longer depends on any member.
+  const component = planGostTunnelExitRelay({ tunnelId, secretSeed: input.secretSeed });
 
   return {
     protocol,

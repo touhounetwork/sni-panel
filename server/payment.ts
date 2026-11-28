@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { MAX_PLAN_PURCHASE_QUANTITY, planCyclePurchaseTotals } from "../shared/planPurchase";
 import { accrueAffiliateCommission } from "./repositories/affiliateRepository";
 import express from "express";
 import { z } from "zod";
@@ -89,6 +90,12 @@ type WxpayConfig = {
   h5AppUrl: string;
 };
 
+type PaymentFeeConfig = {
+  enabled: boolean;
+  rateBps: number;
+  fixedCents: number;
+};
+
 type PaymentConfig = {
   enabled: boolean;
   productName: string;
@@ -105,7 +112,15 @@ type PaymentConfig = {
   wxpay: WxpayConfig;
   stripe: StripeConfig;
   gmpay: GmPayConfig;
+  fees: {
+    alipay: PaymentFeeConfig;
+    wxpay: PaymentFeeConfig;
+    stripe: PaymentFeeConfig;
+    usdt: PaymentFeeConfig;
+  };
 };
+
+const defaultPaymentFee: PaymentFeeConfig = { enabled: false, rateBps: 0, fixedCents: 0 };
 
 const defaultPaymentConfig: PaymentConfig = {
   enabled: false,
@@ -162,6 +177,12 @@ const defaultPaymentConfig: PaymentConfig = {
     secretKey: "",
     network: "tron",
     signatureAlgorithm: "md5",
+  },
+  fees: {
+    alipay: { ...defaultPaymentFee },
+    wxpay: { ...defaultPaymentFee },
+    stripe: { ...defaultPaymentFee },
+    usdt: { ...defaultPaymentFee },
   },
 };
 
@@ -221,6 +242,12 @@ const paymentConfigInput = z.object({
     network: z.enum(GM_PAY_NETWORKS),
     signatureAlgorithm: z.enum(GM_PAY_SIGNATURE_ALGORITHMS).optional(),
   }).optional(),
+  fees: z.object({
+    alipay: z.object({ enabled: z.boolean(), rateBps: z.number().int().min(0).max(10000), fixedCents: z.number().int().min(0).max(1_000_000) }),
+    wxpay: z.object({ enabled: z.boolean(), rateBps: z.number().int().min(0).max(10000), fixedCents: z.number().int().min(0).max(1_000_000) }),
+    stripe: z.object({ enabled: z.boolean(), rateBps: z.number().int().min(0).max(10000), fixedCents: z.number().int().min(0).max(1_000_000) }),
+    usdt: z.object({ enabled: z.boolean(), rateBps: z.number().int().min(0).max(10000), fixedCents: z.number().int().min(0).max(1_000_000) }),
+  }).optional(),
 });
 
 const createOrderInput = z.object({
@@ -228,6 +255,8 @@ const createOrderInput = z.object({
   paymentType: z.enum(["alipay", "wxpay", "stripe", "usdt"]),
   planId: z.number().int().positive().optional(),
   subscriptionId: z.number().int().positive().optional(),
+  quantity: z.number().int().min(1).max(MAX_PLAN_PURCHASE_QUANTITY).default(1),
+  billingCycleDays: z.number().int().min(0).optional(),
   discountCode: z.string().trim().max(64).optional(),
   orderType: z.enum(["balance", "test"]).optional(),
   returnPath: z.enum(PAYMENT_RETURN_PATHS).optional(),
@@ -243,6 +272,30 @@ function mergeConfig(raw: any): PaymentConfig {
     wxpay: { ...defaultPaymentConfig.wxpay, ...(raw?.wxpay || {}) },
     stripe: { ...defaultPaymentConfig.stripe, ...(raw?.stripe || {}) },
     gmpay: { ...defaultPaymentConfig.gmpay, ...(raw?.gmpay || {}) },
+    fees: {
+      ...defaultPaymentConfig.fees,
+      ...(raw?.fees || {}),
+      alipay: { ...defaultPaymentConfig.fees.alipay, ...(raw?.fees?.alipay || {}) },
+      wxpay: { ...defaultPaymentConfig.fees.wxpay, ...(raw?.fees?.wxpay || {}) },
+      stripe: { ...defaultPaymentConfig.fees.stripe, ...(raw?.fees?.stripe || {}) },
+      usdt: { ...defaultPaymentConfig.fees.usdt, ...(raw?.fees?.usdt || {}) },
+    },
+  };
+}
+
+function paymentFeeQuote(config: PaymentConfig, paymentType: "alipay" | "wxpay" | "stripe" | "usdt", amountCents: number) {
+  const baseAmountCents = Math.max(0, Math.round(amountCents));
+  const feeConfig = config.fees[paymentType];
+  const feeCents = config.enabled && feeConfig.enabled
+    ? Math.ceil(baseAmountCents * feeConfig.rateBps / 10000) + feeConfig.fixedCents
+    : 0;
+  return {
+    enabled: config.enabled && feeConfig.enabled,
+    rateBps: feeConfig.rateBps,
+    fixedCents: feeConfig.fixedCents,
+    baseAmountCents,
+    feeCents,
+    totalAmountCents: baseAmountCents + feeCents,
   };
 }
 
@@ -889,14 +942,15 @@ async function finalizePaidOrder(outTradeNo: string) {
           await db.updatePaymentOrder(outTradeNo, { status: "completed", failureReason: null } as any);
           return;
         }
-        await db.addUserBalance(order.userId, Number(order.amountCents || 0), {
+        const creditedAmountCents = Number((order as any).baseAmountCents || order.amountCents || 0);
+        await db.addUserBalance(order.userId, creditedAmountCents, {
           type: "payment",
           description: `在线充值：${outTradeNo}`,
           paymentOrderNo: outTradeNo,
         } as any);
         await db.recoverUserForwardAccessIfEligible(order.userId);
         await db.updatePaymentOrder(outTradeNo, { status: "completed", failureReason: null } as any);
-        appendPanelLog("info", `[Balance] payment recharge user=${order.userId} amount=${order.amountCents} order=${outTradeNo}`);
+        appendPanelLog("info", `[Balance] payment recharge user=${order.userId} amount=${creditedAmountCents} fee=${Number((order as any).feeAmountCents || 0)} order=${outTradeNo}`);
         return;
       }
       await db.updatePaymentOrder(outTradeNo, { status: "completed", failureReason: null } as any);
@@ -1035,10 +1089,29 @@ export async function reconcilePendingPaymentOrders() {
 }
 
 export const paymentRouter = router({
+  feeQuote: protectedProcedure
+    .input(z.object({
+      amountCents: z.number().int().min(0).max(100_000_000),
+      paymentType: z.enum(["alipay", "wxpay", "stripe", "usdt"]),
+    }))
+    .query(async ({ input }) => {
+      const config = await getPaymentConfig();
+      const provider = input.paymentType === "stripe"
+        ? "stripe"
+        : input.paymentType === "usdt"
+          ? "gmpay"
+          : input.paymentType === "alipay"
+            ? config.routes.alipay
+            : config.routes.wxpay;
+      const baseAmountCents = provider === "stripe"
+        ? normalizedStripeOrderAmountCents(input.amountCents, config.stripe.currency)
+        : input.amountCents;
+      return paymentFeeQuote(config, input.paymentType, baseAmountCents);
+    }),
   availableMethods: protectedProcedure.query(async () => {
     const config = await getPaymentConfig();
     if (!config.enabled) return [];
-    const methods: Array<{ value: "alipay" | "wxpay" | "stripe" | "usdt"; label: string }> = [];
+    const methods: Array<{ value: "alipay" | "wxpay" | "stripe" | "usdt"; label: string; feeEnabled: boolean; rateBps: number; fixedCents: number }> = [];
     const alipayProvider = config.routes.alipay;
     const wxpayProvider = config.routes.wxpay;
     const usable = (provider: PaymentProvider) => {
@@ -1051,17 +1124,21 @@ export const paymentRouter = router({
         return true;
       } catch { return false; }
     };
+    const addMethod = (value: "alipay" | "wxpay" | "stripe" | "usdt", label: string) => {
+      const fee = config.fees[value];
+      methods.push({ value, label, feeEnabled: fee.enabled, rateBps: fee.rateBps, fixedCents: fee.fixedCents });
+    };
     if (usable(alipayProvider)) {
-      methods.push({ value: "alipay", label: "支付宝" });
+      addMethod("alipay", "支付宝");
     }
     if (usable(wxpayProvider)) {
-      methods.push({ value: "wxpay", label: "微信支付" });
+      addMethod("wxpay", "微信支付");
     }
     if (usable("stripe")) {
-      methods.push({ value: "stripe", label: "Stripe" });
+      addMethod("stripe", "Stripe");
     }
     if (usable("gmpay")) {
-      methods.push({ value: "usdt", label: "USDT" });
+      addMethod("usdt", "USDT");
     }
     return methods;
   }),
@@ -1106,6 +1183,7 @@ export const paymentRouter = router({
           apiBase: normalizeGmPayBase(input.gmpay.apiBase),
           secretKey: input.gmpay.secretKey?.trim() || previous.gmpay.secretKey,
         } : previous.gmpay,
+        fees: input.fees ?? previous.fees,
       });
       if (next.gmpay.enabled && (!next.gmpay.apiBase || !next.gmpay.pid || !next.gmpay.secretKey)) {
         throw new Error("启用 USDT 支付前请完整填写网关地址、商户 PID 和商户密钥");
@@ -1194,13 +1272,13 @@ export const paymentRouter = router({
       let subjectSuffix = ctx.user.username;
       let discountCodeId: number | null = null;
       let discountAmountCents = 0;
+      let planDurationDays: number | null = null;
+      if (!input.planId && (input.quantity !== 1 || input.billingCycleDays !== undefined)) throw new Error("购买期数仅适用于套餐订单");
       if (input.subscriptionId && !input.planId) {
         throw new Error("renewal order requires a plan");
       }
       if (input.planId) {
-        const shopEnabled = (await db.getSetting("storeEnabled")) === "true";
-        if (!shopEnabled) throw new Error("商店功能未开启");
-        const plan = await db.getSubscriptionPlanById(input.planId);
+        let adminSelfRenewal = false;
         if (input.subscriptionId) {
           const target = await db.getUserSubscriptionById(input.subscriptionId);
           if (!target || Number(target.userId) !== Number(ctx.user.id)) {
@@ -1212,12 +1290,20 @@ export const paymentRouter = router({
           if (target.status === "cancelled") {
             throw new Error("cancelled subscriptions cannot be renewed");
           }
-          if (!db.isUserRenewableSubscriptionSource(target.source)) {
+          if (target.adminDismissedAt) throw new Error("该订阅已删除");
+          adminSelfRenewal = target.source === "admin"
+            && (target.allowSelfRenew === true || target.allowSelfRenew === 1);
+          if (!db.isUserRenewableSubscriptionSource(target.source, adminSelfRenewal)) {
             throw new Error("administrator-assigned subscriptions must be renewed by an administrator");
           }
         }
-        if (!plan || !plan.isActive || !plan.isStoreVisible) throw new Error("套餐不可购买");
-        let amountCentsForPlan = Number(plan.priceCents || 0);
+        const shopEnabled = (await db.getSetting("storeEnabled")) === "true";
+        if (!shopEnabled && !adminSelfRenewal) throw new Error("商店功能未开启");
+        const plan = await db.getSubscriptionPlanById(input.planId);
+        if (!plan || !plan.isActive || (!adminSelfRenewal && !plan.isStoreVisible)) throw new Error("套餐不可购买");
+        const totals = planCyclePurchaseTotals(plan, input.quantity, input.billingCycleDays);
+        planDurationDays = totals.durationDays;
+        let amountCentsForPlan = totals.priceCents;
         if (input.discountCode) {
           if ((await db.getSetting("discountEnabled")) === "false") throw new Error("折扣码功能已关闭");
           const discount = await db.previewDiscount(input.discountCode, amountCentsForPlan, input.planId);
@@ -1226,7 +1312,7 @@ export const paymentRouter = router({
           amountCentsForPlan = discount.finalAmountCents;
         }
         amount = amountCentsForPlan / 100;
-        subjectSuffix = `${plan.name} - ${ctx.user.username}`;
+        subjectSuffix = `${plan.name}${input.quantity > 1 ? ` × ${input.quantity} 期` : ""} - ${ctx.user.username}`;
       }
       if (amount < config.minAmount) throw new Error(`最低支付金额为 ${config.minAmount}`);
       if (config.maxAmount > 0 && amount > config.maxAmount) throw new Error(`最高支付金额为 ${config.maxAmount}`);
@@ -1254,9 +1340,11 @@ export const paymentRouter = router({
       }
 
       const rawAmountCents = Math.round(amount * 100);
-      const amountCents = provider === "stripe"
+      const baseAmountCents = provider === "stripe"
         ? normalizedStripeOrderAmountCents(rawAmountCents, config.stripe.currency)
         : rawAmountCents;
+      const fee = paymentFeeQuote(config, input.paymentType, baseAmountCents);
+      const amountCents = fee.totalAmountCents;
       const outTradeNo = createOutTradeNo();
       const panelUrl = await getConfiguredPanelUrl();
       if (!panelUrl) throw new Error("请先配置面板公开访问地址");
@@ -1285,9 +1373,13 @@ export const paymentRouter = router({
           status: "pending",
           subject,
           amountCents,
+          baseAmountCents: fee.baseAmountCents,
+          feeAmountCents: fee.feeCents,
           currency: provider === "stripe" ? config.stripe.currency.toUpperCase() : "CNY",
           orderType: input.planId ? "plan" : input.orderType || "balance",
           planId: input.planId ?? null,
+          planQuantity: input.quantity,
+          planDurationDays,
           subscriptionId: input.subscriptionId ?? null,
           discountCodeId,
           discountConsumed: !!discountCodeId,

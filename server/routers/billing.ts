@@ -6,6 +6,8 @@ import * as db from "../db";
 import { refreshUserForwardEndpoints } from "./helpers";
 import { adjustUserBalanceCommand, setUserBalanceCommand } from "../services/userCommandService";
 import { clearForwardxAiSettingsCache } from "../ai/settings";
+import { MAX_TRAFFIC_ADDON_QUANTITY } from "../../shared/trafficAddonPurchase";
+import { MAX_PLAN_PURCHASE_QUANTITY, planCyclePurchaseTotals } from "../../shared/planPurchase";
 
 const dateInput = z.string().trim().optional().nullable();
 const billingPageInput = z.object({
@@ -136,18 +138,31 @@ export const billingRouter = router({
     .input(z.object({
       planId: z.number().int().positive(),
       subscriptionId: z.number().int().positive().optional(),
+      quantity: z.number().int().min(1).max(MAX_PLAN_PURCHASE_QUANTITY).default(1),
+      billingCycleDays: z.number().int().min(0).optional(),
       discountCode: z.string().trim().max(64).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
+      const target = input.subscriptionId ? await db.getUserSubscriptionById(input.subscriptionId) : null;
+      const adminSelfRenewal = !!target
+        && Number(target.userId) === Number(ctx.user.id)
+        && Number(target.planId) === Number(input.planId)
+        && target.status !== "cancelled"
+        && target.source === "admin"
+        && (target.allowSelfRenew === true || target.allowSelfRenew === 1);
+      if ((await db.getSetting("storeEnabled")) !== "true" && !adminSelfRenewal) {
+        throw new Error("商店功能未开启");
+      }
       const plan = await db.getSubscriptionPlanById(input.planId);
-      if (!plan || !plan.isActive || !plan.isStoreVisible) throw new Error("套餐不可购买");
+      if (!plan || !plan.isActive || (!adminSelfRenewal && !plan.isStoreVisible)) throw new Error("套餐不可购买");
+      const totals = planCyclePurchaseTotals(plan, input.quantity, input.billingCycleDays);
       let discountCodeId: number | null = null;
       if (input.discountCode) {
         if ((await db.getSetting("discountEnabled")) === "false") throw new Error("折扣码功能已关闭");
-        const preview = await db.previewDiscount(input.discountCode, Number(plan.priceCents || 0), input.planId);
+        const preview = await db.previewDiscount(input.discountCode, totals.priceCents, input.planId);
         discountCodeId = preview.discountCodeId;
       }
-      const result = await db.purchasePlanWithBalance(ctx.user.id, input.planId, discountCodeId, input.subscriptionId);
+      const result = await db.purchasePlanWithBalance(ctx.user.id, input.planId, discountCodeId, input.subscriptionId, input.quantity, input.billingCycleDays);
       await refreshUserForwardEndpoints(ctx.user.id, "balance-plan-purchased");
       appendPanelLog("info", `[Plan] balance purchase user=${ctx.user.id} plan=${input.planId}`);
       return result;
@@ -157,11 +172,12 @@ export const billingRouter = router({
     .input(z.object({
       addonId: z.number().int().positive(),
       subscriptionId: z.number().int().positive().optional(),
+      quantity: z.number().int().min(1).max(MAX_TRAFFIC_ADDON_QUANTITY).default(1),
     }))
     .mutation(async ({ input, ctx }) => {
-      const result = await db.purchaseTrafficAddonWithBalance(ctx.user.id, input.addonId, input.subscriptionId);
+      const result = await db.purchaseTrafficAddonWithBalance(ctx.user.id, input.addonId, input.subscriptionId, input.quantity);
       await refreshUserForwardEndpoints(ctx.user.id, "traffic-addon-purchased");
-      appendPanelLog("info", `[TrafficAddon] balance purchase user=${ctx.user.id} addon=${input.addonId} bytes=${result.trafficBytes}`);
+      appendPanelLog("info", `[TrafficAddon] balance purchase user=${ctx.user.id} addon=${input.addonId} quantity=${result.quantity} bytes=${result.trafficBytes} cents=${result.priceCents}`);
       return result;
     }),
 

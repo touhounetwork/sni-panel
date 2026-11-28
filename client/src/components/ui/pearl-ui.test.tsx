@@ -39,7 +39,7 @@ test("rule card controls reserve identical space with and without sorting", () =
 
 test("idle sortable items do not retain a different compositing layer from filtered cards", () => {
   const source = readFileSync("client/src/components/SortableDragHandle.tsx", "utf8");
-  assert.match(source, /willChange: isDragging \|\| transform \? "transform" : undefined/);
+  assert.match(source, /willChange: isDragging \|\| moving \? "transform" : undefined/);
   assert.doesNotMatch(source, /willChange: "transform"/);
 });
 
@@ -85,9 +85,9 @@ test("rule groups clip during disclosure but let expanded card shadows remain vi
   assert.match(groupItems, /transition-\[grid-template-rows,opacity\]/);
 });
 
-test("grouped rule cards use normal text rasterization without permanent compositing hints", () => {
+test("grouped rule and host cards use normal text rasterization without permanent compositing hints", () => {
   const baseCss = readFileSync("client/src/index.css", "utf8");
-  for (const selector of [".rule-card-grid-static", ".rule-card-grid-static > *"]) {
+  for (const selector of [".rule-card-grid-static", ".rule-card-grid-static > *", ".host-card-grid-static", ".host-card-grid-static > *", ".host-card-mode-content"]) {
     const block = baseCss.slice(baseCss.indexOf(`${selector} {`)).split("}")[0];
     assert.match(block, /transform: none !important/);
     assert.doesNotMatch(block, /will-change:|backface-visibility:|text-rendering:|font-smoothing:/);
@@ -112,6 +112,9 @@ test("shared dialogs scroll long forms within short viewports instead of clippin
   const source = readFileSync("client/src/components/ui/dialog.tsx", "utf8");
   const content = source.match(/className=\{cn\("(dialog-panel[^"]+)"/)?.[1];
   assert.ok(content);
+  assert.ok(content.split(" ").includes("relative"), "close button stays inside the dialog after its transform animation ends");
+  assert.match(source, /setProperty\("--forwardx-dialog-scroll-top", `\$\{event\.currentTarget\.scrollTop\}px`\)/);
+  assert.match(source, /top-\[calc\(1rem\+var\(--forwardx-dialog-scroll-top,0px\)\)\]/);
   assert.match(content, /overflow-y-auto/);
   assert.match(content, /overflow-x-hidden/);
   assert.doesNotMatch(content, /(?:^|\s)overflow-hidden(?:\s|$)/);
@@ -204,13 +207,23 @@ test("Dashboard traffic shares one card with responsive internal sections", asyn
   for (const loading of [false, true]) {
     const html = renderToStaticMarkup(<DashboardTrafficOverview tunnelData={[]} portData={[]} groupData={[]} loading={loading} />);
     assert.equal((html.match(/glass-panel pearl-card /g) || []).length, 1);
-    assert.equal((html.match(/<section /g) || []).length, 3);
+    assert.equal((html.match(/<section /g) || []).length, loading ? 3 : 0);
     for (const label of ["隧道流量", "端口转发流量", "转发组流量"]) assert.match(html, new RegExp(label));
-    assert.match(html, /divide-y divide-border\/50 lg:grid-cols-3 lg:divide-x lg:divide-y-0/);
+    if (loading) assert.match(html, /divide-y divide-border\/50 lg:grid-cols-3 lg:divide-x lg:divide-y-0/);
+    else assert.match(html, /暂无数据/);
     assert.doesNotMatch(html, /backdrop-blur/);
-    if (!loading) assert.equal((html.match(/暂无流量数据/g) || []).length, 3);
+    if (!loading) assert.equal((html.match(/暂无/g) || []).length, 4);
     else assert.match(html, /animate-spin/);
   }
+  const single = renderToStaticMarkup(<DashboardTrafficOverview tunnelData={[]} portData={[{ id: 2, name: "Port example", value: 4096 }]} groupData={[]} loading={false} />);
+  assert.equal((single.match(/<section /g) || []).length, 1);
+  assert.match(single, /lg:grid-cols-1/);
+  assert.match(single, /隧道流量/);
+  assert.match(single, /转发组流量/);
+  assert.doesNotMatch(single, /mx-auto|max-w-4xl|lg:grid-cols-1 2xl:grid-cols/);
+  assert.match(single, /sm:grid-cols-\[220px_minmax\(0,1fr\)\]/);
+  assert.match(single, /sm:h-56/);
+  assert.match(single, /sm:max-h-56/);
   const html = renderToStaticMarkup(<DashboardTrafficOverview tunnelData={[{ id: 1, name: "Tunnel example", value: 2048 }]} portData={[{ id: 2, name: "Port example", value: 4096 }]} groupData={[{ id: 3, name: "Group example", value: 1024 }]} loading={false} />);
   for (const label of ["Tunnel example", "Port example", "Group example", "2 KB", "4 KB", "1 KB"]) assert.ok(html.includes(label));
   assert.doesNotMatch(html, /暂无流量数据/);
@@ -605,9 +618,7 @@ test("Content switches render real content immediately without initial fade or l
   assert.doesNotMatch(html, /inert=""|aria-hidden="true"|opacity:0|scale\(/);
   const source = readFileSync("client/src/components/ui/content-transition.tsx", "utf8");
   assert.match(source, /useMotionEnabled\(\)/);
-  assert.match(source, /inert=\{!present\}/);
-  assert.match(source, /initial=\{false\}/);
-  assert.doesNotMatch(source, /setInterval|requestAnimationFrame/);
+  assert.doesNotMatch(source, /AnimatePresence|key=\{transitionKey\}|opacity:|setInterval|requestAnimationFrame/);
   const rules = readFileSync("client/src/pages/Rules.tsx", "utf8");
   assert.match(rules, /aria-hidden=\{!open\}\s+inert=\{!open\}/);
 });

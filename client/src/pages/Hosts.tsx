@@ -15,6 +15,7 @@ import ListSettings from "@/components/ListSettings";
 import ColumnResizeHandle from "@/components/ColumnResizeHandle";
 import { useHostTableLayout } from "@/hooks/useHostTableLayout";
 import type { HostTableColumnId } from "@shared/hostTableLayout";
+import { DEFAULT_HOST_RENEWAL_CURRENCY, HOST_RENEWAL_CURRENCIES, hostRenewalCostSchema, type HostRenewalCost } from "@shared/hostRenewalCost";
 import DateTimePickerInput, {
   formatDateInputValue as formatDateTimeLocal,
   parseDateInputValue as parseDateTimeLocal,
@@ -38,9 +39,11 @@ import { normalizeHostDdnsIpVersion, type HostDdnsIpVersion } from "@shared/host
 import HostGroupManager, { compareHostGroupDisplayOrder, type HostGroupView, type HostGroupViewMode } from "@/components/hosts/HostGroupManager";
 import HostProbeServiceManager, { type HostProbeServiceViewMode } from "@/components/hosts/HostProbeServiceManager";
 import HostProbeServiceLatencyDialog from "@/components/hosts/HostProbeServiceLatencyDialog";
+import HostStreamUnlockDialog from "@/components/hosts/HostStreamUnlockDialog";
 import {
   compareVersions,
   formatBytes,
+  formatHostRenewalCost,
   formatUptime,
   hostAddressText,
   hostPrimaryAddressText,
@@ -559,6 +562,8 @@ type HostFormData = {
   portAllowlist: string;
   purchasedAt: string;
   stoppedAt: string;
+  renewalAmount: string;
+  renewalCurrency: HostRenewalCost["currency"];
   trafficLimitGb: string;
   trafficMeasureMode: HostTrafficMeasureMode;
   trafficFailoverEnabled: boolean;
@@ -601,6 +606,8 @@ const defaultFormData: HostFormData = {
   portAllowlist: "",
   purchasedAt: "",
   stoppedAt: "",
+  renewalAmount: "",
+  renewalCurrency: DEFAULT_HOST_RENEWAL_CURRENCY,
   trafficLimitGb: "",
   trafficMeasureMode: "both",
   trafficFailoverEnabled: false,
@@ -1024,7 +1031,7 @@ const HOST_MANAGE_TABS_USER = ["hosts"] as const;
 const HOST_MANAGE_TAB_ITEMS_ADMIN = [
   { value: "hosts", label: translateText("主机管理"), icon: Server },
   { value: "groups", label: translateText("分组管理"), icon: FolderKanban },
-  { value: "tokens", label: translateText("Token 管理"), icon: Key },
+  { value: "tokens", label: translateText("Agent 管理"), icon: Key },
   { value: "services", label: translateText("服务管理"), icon: Rows3 },
   { value: "commands", label: translateText("批量命令"), icon: TerminalSquare },
 ] as const satisfies readonly SlidingTabItem<HostManageTab>[];
@@ -1035,7 +1042,7 @@ const HOST_MANAGE_TAB_ITEMS_USER = [
 const HOST_MANAGE_FILTER_CONFIG: Record<HostManageTab, { placeholder: string; unit: string }> = {
   hosts: { placeholder: translateText("搜索主机 / IP / 系统 / Agent 版本"), unit: translateText("台") },
   groups: { placeholder: translateText("搜索分组 / 主机名称 / 状态"), unit: translateText("组") },
-  tokens: { placeholder: translateText("搜索 Token / 备注 / 状态 / 关联主机"), unit: translateText("个") },
+  tokens: { placeholder: translateText("搜索 Agent / Token / 备注 / 状态 / 关联主机"), unit: translateText("个") },
   services: { placeholder: translateText("搜索服务 / 目标地址 / 类型 / 主机范围"), unit: translateText("项") },
   commands: { placeholder: translateText("搜索节点 / IP / Agent 版本"), unit: translateText("台") },
 };
@@ -1356,6 +1363,7 @@ function HostsContent() {
   const [hostDialogTab, setHostDialogTab] = useState<HostDialogTab>("basic");
   const [upgradeHost, setUpgradeHost] = useState<any>(null);
   const [probeLatencyHost, setProbeLatencyHost] = useState<any>(null);
+  const [streamUnlockHost, setStreamUnlockHost] = useState<any>(null);
   const [resetTrafficHost, setResetTrafficHost] = useState<any>(null);
   const [resetTrafficHostId, setResetTrafficHostId] = useState<number | null>(null);
   const [trafficCorrectionHost, setTrafficCorrectionHost] = useState<any>(null);
@@ -1724,6 +1732,8 @@ function HostsContent() {
       portAllowlist: host.portAllowlist || "",
       purchasedAt: formatDateTimeLocal(host.purchasedAt),
       stoppedAt: formatDateTimeLocal(host.stoppedAt),
+      renewalAmount: host.renewalCostCents == null ? "" : String(host.renewalCostCents / 100),
+      renewalCurrency: HOST_RENEWAL_CURRENCIES.find(currency => currency === host.renewalCurrency) ?? DEFAULT_HOST_RENEWAL_CURRENCY,
       trafficLimitGb: formatTrafficLimitGbInput(host.trafficLimit),
       trafficMeasureMode: normalizeHostTrafficMeasureMode(host.trafficMeasureMode),
       trafficFailoverEnabled: !!host.trafficFailoverEnabled,
@@ -1814,6 +1824,20 @@ function HostsContent() {
       toast.error(translateText("机器停止时间必须晚于购买时间"));
       return;
     }
+    const renewalAmount = form.renewalAmount.trim();
+    let renewalCost: HostRenewalCost | null = null;
+    if (user?.role === "admin" && renewalAmount) {
+      const result = hostRenewalCostSchema.safeParse({
+        amountCents: Math.round(Number(renewalAmount) * 100),
+        currency: form.renewalCurrency,
+      });
+      if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(renewalAmount) || !result.success) {
+        toast.error(translateText("请输入有效的续费金额，最多两位小数"));
+        setHostDialogTab("other");
+        return;
+      }
+      renewalCost = result.data;
+    }
     const trafficLimitGb = Number(String(form.trafficLimitGb || "").trim() || 0);
     if (user?.role === "admin" && (!Number.isFinite(trafficLimitGb) || trafficLimitGb < 0)) {
       toast.error(translateText("套餐流量不能小于 0"));
@@ -1847,6 +1871,7 @@ function HostsContent() {
           agentPanelUrl: normalizeAgentPanelUrl(form.agentPanelUrl) || null,
           purchasedAt: purchasedAt ? purchasedAt.toISOString() : null,
           stoppedAt: stoppedAt ? stoppedAt.toISOString() : null,
+          renewalCost,
           trafficLimit: trafficLimitBytes,
           trafficMeasureMode: form.trafficMeasureMode,
           trafficFailoverEnabled: form.trafficFailoverEnabled,
@@ -2082,6 +2107,7 @@ function HostsContent() {
       onResetTraffic={user?.role === "admin" ? requestResetHostTraffic : undefined}
       onCorrectTraffic={user?.role === "admin" ? requestCorrectHostTraffic : undefined}
       onViewProbeLatency={setProbeLatencyHost}
+      onStreamUnlock={setStreamUnlockHost}
       resetTrafficPending={resetTrafficHostId === host.id && resetHostTrafficMutation.isPending}
       traffic={hostTrafficById.get(host.id)}
       metrics={hostLatestMetricSeriesById.get(host.id) ?? null}
@@ -2235,6 +2261,10 @@ function HostsContent() {
       case "expiry": {
         const remaining = formatHostRemainingDays(host.purchasedAt, host.stoppedAt);
         return <span className={cn("block truncate text-xs font-medium tabular-nums", hostRemainingClass(remaining))} title={formatHostExpiryTitle(host.stoppedAt, remaining)}>{remaining}</span>;
+      }
+      case "renewalCost": {
+        const cost = formatHostRenewalCost(host.renewalCostCents, host.renewalCurrency);
+        return <span className="block truncate text-xs tabular-nums" title={cost ?? undefined}>{cost ?? "—"}</span>;
       }
       case "cpu": return <HostListResourceRow icon={Cpu} label="CPU" value={metric?.cpuUsage} detail={host.cpuInfo ? String(host.cpuInfo) : undefined} isOnline={!!host.isOnline} />;
       case "memory": return <HostListResourceRow icon={MemoryStick} label="RAM" value={metric?.memoryUsage} detail={formatMetricSizeDetail(metric?.memoryUsed, host.memoryTotal)} isOnline={!!host.isOnline} />;
@@ -2493,8 +2523,8 @@ function HostsContent() {
           />
           <HostTrafficSummaryCard
             title={translateText("当前瞬时流量")}
-            inValue={formatOptionalBytesPerSecond(effectiveHostSummary?.currentTrafficIn)}
-            outValue={formatOptionalBytesPerSecond(effectiveHostSummary?.currentTrafficOut)}
+            inValue={formatBytesPerSecond(effectiveHostSummary?.currentTrafficIn)}
+            outValue={formatBytesPerSecond(effectiveHostSummary?.currentTrafficOut)}
             icon={ActivitySquare}
             loading={isEffectiveHostSummaryLoading && !effectiveHostSummary}
             cacheKey="hosts.summary.currentTraffic"
@@ -2707,7 +2737,7 @@ function HostsContent() {
               </div>
               <p className="text-lg font-medium">{isHostTextFiltered ? translateText("未找到匹配主机") : isHostGroupFiltered ? translateText("当前分组暂无主机") : translateText("暂无主机")}</p>
               <p className="text-sm mt-1 text-muted-foreground/80">
-                {isHostTextFiltered ? translateText("调整筛选内容或清空搜索") : isHostGroupFiltered ? translateText("可以在分组管理中为该分组添加主机") : user?.role === "admin" ? translateText("点击添加主机生成 Agent 安装命令") : translateText("请联系管理员添加主机")}
+                {isHostTextFiltered ? translateText("调整筛选内容或清空搜索") : isHostGroupFiltered ? translateText("可以在分组管理中为该分组添加主机") : user?.role === "admin" ? translateText("点击添加主机，复制统一安装指令") : translateText("请联系管理员添加主机")}
               </p>
             </div>
           </CardContent>
@@ -2780,6 +2810,10 @@ function HostsContent() {
         onOpenChange={(open) => !open && setProbeLatencyHost(null)}
         host={probeLatencyHost}
         services={probeServices as any[]}
+      />
+      <HostStreamUnlockDialog
+        host={streamUnlockHost}
+        onOpenChange={(open) => !open && setStreamUnlockHost(null)}
       />
       {/* Reset Host Traffic Dialog */}
       {deletingHostId !== null && <HostDeleteDialog
@@ -3154,6 +3188,23 @@ function HostsContent() {
                             onChange={(value) => setForm({ ...form, stoppedAt: value })}
                             align="end"
                           />
+                        </div>
+                        <div className="col-span-2 min-w-0 space-y-1 sm:col-span-1">
+                          <Label htmlFor="host-renewal-amount" className="text-sm">{translateText("续费金额")}</Label>
+                          <div className="flex min-w-0 gap-2">
+                            <Input id="host-renewal-amount" inputMode="decimal" className="h-8 min-w-0"
+                              value={form.renewalAmount} placeholder={translateText("留空不记录")}
+                              onChange={(event) => setForm({ ...form, renewalAmount: event.target.value })} />
+                            <Select value={form.renewalCurrency}
+                              onValueChange={(currency) => setForm({ ...form, renewalCurrency: currency as HostRenewalCost["currency"] })}>
+                              <SelectTrigger aria-label={translateText("币种")} className="h-8 w-[5.25rem] shrink-0">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {HOST_RENEWAL_CURRENCIES.map(currency => <SelectItem key={currency} value={currency}>{currency}</SelectItem>)}
+                              </SelectContent>
+                            </Select>
+                          </div>
                         </div>
                         <div className="col-span-2 grid min-w-0 grid-cols-2 gap-2.5 md:grid-cols-[minmax(0,0.75fr)_minmax(0,1.25fr)_minmax(0,1fr)]">
                           <div className="min-w-0 space-y-1">

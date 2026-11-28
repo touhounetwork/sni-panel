@@ -11,9 +11,13 @@ test("plan traffic controls and badges use the project selector and support both
   try {
     for (const language of ["zh-CN", "en"] as const) {
       setLanguagePreference(language); await initializeLanguage();
-      const both = renderToStaticMarkup(<PlanTrafficModeBadge />);
+      const both = renderToStaticMarkup(<PlanTrafficModeBadge mode="both" />);
+      const legacy = renderToStaticMarkup(<PlanTrafficModeBadge />);
       const outbound = renderToStaticMarkup(<PlanTrafficModeBadge mode="outbound" />);
+      const inboundOutbound = renderToStaticMarkup(<PlanTrafficModeBadge mode="inbound_outbound" />);
       const field = renderToStaticMarkup(<PlanTrafficModeField value="outbound" onChange={() => {}} />);
+      const bothField = renderToStaticMarkup(<PlanTrafficModeField value="both" onChange={() => {}} />);
+      const inboundOutboundField = renderToStaticMarkup(<PlanTrafficModeField value="inbound_outbound" onChange={() => {}} />);
       assert.match(field, /role="combobox"/);
       assert.match(field, /for="plan-traffic-mode"/);
       assert.match(field, /pearl-select-trigger/);
@@ -21,7 +25,13 @@ test("plan traffic controls and badges use the project selector and support both
       assert.doesNotMatch(field, /<select(?![^>]*aria-hidden="true")/);
       assert.match(outbound + field, language === "en" ? /One-way \(Outbound\)/ : /单向（仅出向）/);
       assert.match(both, language === "en" ? /Total \(both directions\)/ : /双向合计/);
-      if (language === "en") assert.doesNotMatch(both + outbound + field, /\p{Script=Han}/u);
+      assert.match(bothField, /aria-describedby="plan-traffic-mode-help"/);
+      assert.match(bothField, language === "en" ? /\(inbound \+ outbound\) × 2/ : /（入向 \+ 出向）× 2/);
+      assert.match(inboundOutbound, language === "en" ? /One-way \(Upload and download\)/ : /单向（上下行）/);
+      assert.match(inboundOutboundField, language === "en" ? /counting each direction once/ : /每个方向各计一次/);
+      // Missing or unknown modes keep the historical 1x (inbound + outbound) accounting.
+      assert.match(legacy, language === "en" ? /One-way \(Upload and download\)/ : /单向（上下行）/);
+      if (language === "en") assert.doesNotMatch(both + legacy + outbound + field + bothField + inboundOutbound + inboundOutboundField, /\p{Script=Han}/u);
       const card = renderToStaticMarkup(<StorePlanCard plan={{ name: "Plan", description: "Custom description", trafficMode: "outbound" }} onBuy={() => {}} />);
       assert.match(card, /Custom description/);
       assert.match(card, language === "en" ? /One-way \(Outbound\)/ : /单向（仅出向）/);
@@ -31,7 +41,7 @@ test("plan traffic controls and badges use the project selector and support both
 
 test("plan mode is saved, restored and displayed in the user's subscription", () => {
   const plans = readFileSync("client/src/pages/Plans.tsx", "utf8");
-  assert.match(plans, /trafficMode: "both"/);
+  assert.match(plans, /trafficMode: "inbound_outbound"/);
   assert.match(plans, /trafficMode: normalizePlanTrafficMode\(plan\.trafficMode\)/);
   assert.match(plans, /trafficMode: form\.trafficMode/);
   assert.match(plans, /<PlanTrafficModeField value=\{form.trafficMode\}/);

@@ -7,6 +7,7 @@ import { announcementsRouter } from "./routers/announcements";
 import { supportTicketsRouter } from "./routers/supportTickets";
 import { affiliatesRouter } from "./routers/affiliates";
 import { mcpRouter } from "./routers/mcp";
+import { mimicCacheRouter } from "./routers/mimicCache";
 import { authRouter } from "./routers/auth";
 import { googleRouter } from "./routers/google";
 import { billingRouter } from "./routers/billing";
@@ -53,6 +54,7 @@ export const appRouter = router({
   supportTickets: supportTicketsRouter,
   affiliates: affiliatesRouter,
   mcp: mcpRouter,
+  mimicCache: mimicCacheRouter,
 });
 
 export type AppRouter = typeof appRouter;

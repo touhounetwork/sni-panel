@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   ChevronRight,
   CircleSlash,
-  Download,
   Gauge,
   Loader2,
   TriangleAlert,
@@ -31,6 +30,7 @@ import {
   LinkSpeedGauge,
 } from "@/components/LinkSpeedGauge";
 import { gaugeStops, peakOfSamples } from "@/lib/linkSpeedGauge";
+import { useLinkSpeedPlayback } from "@/hooks/useLinkSpeedPlayback";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -171,7 +171,7 @@ function PhaseBar({
         <div
           className={cn(
             "h-full rounded-full",
-            animated && "transition-[width] duration-500 ease-linear",
+            animated && "transition-[width] duration-100 ease-linear",
           )}
           style={{
             width: `${percent}%`,
@@ -242,19 +242,25 @@ export function LinkSpeedTestButton({
     },
     onError: (error) => toast.error(error.message),
   });
-  const samples = status?.samples || [];
+  const playback = useLinkSpeedPlayback(status, open && motionEnabled && !jobLost);
+  const samples = playback.samples;
   const latest = samples.at(-1);
+  const displayState = playback.pending
+    ? latest?.direction ?? status?.samples[0]?.direction ?? status?.state
+    : status?.state;
   const liveDirection =
-    active && (status?.state === "upload" || status?.state === "download")
-      ? status.state
+    !jobLost && (active || playback.pending) &&
+    (displayState === "upload" || displayState === "download")
+      ? displayState
       : undefined;
   const liveMbps =
     liveDirection && latest?.direction === liveDirection ? latest.mbps : 0;
   const phaseSeconds = status?.duration || Number(duration) || 10;
   const phasePercent = (direction: LinkSpeedDirection) => {
     if (!status) return 0;
-    if (status[direction] || status.state === "completed") return 100;
-    if (status.state !== direction) return 0;
+    if (displayState === "completed" ||
+      (direction === "upload" && displayState === "download")) return 100;
+    if (displayState !== direction) return status[direction] ? 100 : 0;
     const elapsed = latest?.direction === direction ? latest.elapsedMs : 0;
     return Math.min(100, (elapsed / (status.duration * 1000)) * 100);
   };
@@ -290,7 +296,7 @@ export function LinkSpeedTestButton({
         completed: t("测速完成"),
         cancelled: t("已取消"),
         error: t("测速失败"),
-      }[status.state]
+      }[displayState || status.state]
     : t("等待测速数据");
   const gaugeLabel = [
     stateLabel,
@@ -300,17 +306,6 @@ export function LinkSpeedTestButton({
   ]
     .filter(Boolean)
     .join("，");
-  const exportResult = () => {
-    if (!status) return;
-    const url = URL.createObjectURL(
-      new Blob([JSON.stringify(status, null, 2)], { type: "application/json" }),
-    );
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `link-speed-${status.id}.json`;
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
   const locked = active || start.isPending;
   const readout = () => {
     if (liveDirection) {
@@ -390,7 +385,7 @@ export function LinkSpeedTestButton({
         <Gauge className="h-3.5 w-3.5" />
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
+        <DialogContent className="grid-rows-[auto_minmax(0,1fr)] !overflow-hidden sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Gauge className="h-5 w-5" />
@@ -398,16 +393,15 @@ export function LinkSpeedTestButton({
             </DialogTitle>
             <DialogDescription>{name}</DialogDescription>
           </DialogHeader>
+          <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain pr-1">
           <div className="space-y-3">
             <LinkSpeedGauge
               stops={stops}
               upload={
-                status?.upload?.mbps ??
-                (liveDirection === "upload" ? liveMbps : undefined)
+                liveDirection === "upload" ? liveMbps : status?.upload?.mbps
               }
               download={
-                status?.download?.mbps ??
-                (liveDirection === "download" ? liveMbps : undefined)
+                liveDirection === "download" ? liveMbps : status?.download?.mbps
               }
               uploadPeak={
                 status?.upload || liveDirection === "upload" ? uploadPeak : 0
@@ -454,11 +448,11 @@ export function LinkSpeedTestButton({
           )}
           <div className="flex flex-wrap items-end gap-3 rounded-xl bg-muted/30 p-3">
             <div className="space-y-2">
-              <Label>{t("协议")}</Label>
+              <Label className="flex h-8 items-start">{t("协议")}</Label>
               <div
                 role="radiogroup"
                 aria-label={t("协议")}
-                className={cn(segmentedControlClassName, "grid grid-cols-2 gap-1")}
+                className={cn(segmentedControlClassName, "grid h-10 grid-cols-2 gap-1")}
               >
                 {(["tcp", "udp"] as const).map((value) => (
                   <button
@@ -480,33 +474,41 @@ export function LinkSpeedTestButton({
               </div>
             </div>
             <div className="min-w-32 flex-1 space-y-2">
-              <Label htmlFor={`speed-duration-${resourceType}-${resourceId}`}>
-                {t("每方向时长（秒）")}
+              <Label className="flex h-8 items-start" htmlFor={`speed-duration-${resourceType}-${resourceId}`}>
+                {t("每方向时长")}
               </Label>
-              <Input
-                id={`speed-duration-${resourceType}-${resourceId}`}
-                type="number"
-                min={3}
-                max={30}
-                value={duration}
-                onChange={(e) => setDuration(e.target.value)}
-                disabled={locked}
-              />
+              <div className="relative">
+                <Input
+                  id={`speed-duration-${resourceType}-${resourceId}`}
+                  className="pr-10"
+                  type="number"
+                  min={3}
+                  max={30}
+                  value={duration}
+                  onChange={(e) => setDuration(e.target.value)}
+                  disabled={locked}
+                />
+                <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground" aria-hidden="true">{t("秒")}</span>
+              </div>
             </div>
             {protocol === "udp" && (
               <div className="min-w-32 flex-1 space-y-2">
-                <Label htmlFor={`speed-rate-${resourceType}-${resourceId}`}>
-                  {t("UDP 发送速率（Mbps）")}
+                <Label className="flex h-8 items-start" htmlFor={`speed-rate-${resourceType}-${resourceId}`}>
+                  {t("UDP 发送速率")}
                 </Label>
-                <Input
-                  id={`speed-rate-${resourceType}-${resourceId}`}
-                  type="number"
-                  min={1}
-                  max={1000}
-                  value={offeredRate}
-                  onChange={(e) => setOfferedRate(e.target.value)}
-                  disabled={locked}
-                />
+                <div className="relative">
+                  <Input
+                    id={`speed-rate-${resourceType}-${resourceId}`}
+                    className="pr-14"
+                    type="number"
+                    min={1}
+                    max={1000}
+                    value={offeredRate}
+                    onChange={(e) => setOfferedRate(e.target.value)}
+                    disabled={locked}
+                  />
+                  <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground" aria-hidden="true">Mbps</span>
+                </div>
               </div>
             )}
             {active ? (
@@ -628,6 +630,8 @@ export function LinkSpeedTestButton({
                           {node.name}
                         </span>{" "}
                         {node.transport}
+                        {node.agentVersion && <span className="ml-1 text-muted-foreground">Agent {node.agentVersion}</span>}
+                        {node.osInfo && <span className="ml-1 text-muted-foreground">{node.osInfo}</span>}
                       </span>
                     </li>
                   ))}
@@ -650,6 +654,11 @@ export function LinkSpeedTestButton({
                     </span>
                   )}
                 </div>
+                {status.benchmark && (
+                  <p className="text-[11px] text-muted-foreground/80">
+                    {t("报告口径")} v{status.benchmark.formatVersion} · Panel {status.benchmark.panelVersion} · {t("按所列节点路径实测")}
+                  </p>
+                )}
               </div>
             </>
           )}
@@ -659,12 +668,7 @@ export function LinkSpeedTestButton({
                 "测速使用临时端口并产生实际流量；测量所列节点路径，不包含用户到入口及出口到业务目标。",
               )}
             </p>
-            {status && !active && (
-              <Button variant="ghost" size="sm" onClick={exportResult}>
-                <Download className="mr-2 h-4 w-4" />
-                {t("导出结果")}
-              </Button>
-            )}
+          </div>
           </div>
         </DialogContent>
       </Dialog>

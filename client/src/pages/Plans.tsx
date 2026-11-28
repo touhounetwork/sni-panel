@@ -15,6 +15,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SlidingTabsList, type SlidingTabItem } from "@/components/ui/sliding-tabs";
 import DataSectionLoading from "@/components/DataSectionLoading";
@@ -30,9 +31,13 @@ import { planDescription, planDescriptionTemplate, planPortCountText } from "@/l
 import { trpc } from "@/lib/trpc";
 import { cn } from "@/lib/utils";
 import { formatTrafficMultiplier } from "@shared/trafficMultiplier";
-import { CheckCircle2, Coins, LayoutGrid, List, Package, Pencil, Plus, RefreshCw, Settings2, ShoppingBag, Trash2 } from "lucide-react";
+import { CheckCircle2, CircleHelp, Coins, LayoutGrid, List, Package, Pencil, Plus, RefreshCw, Settings2, ShoppingBag, Trash2 } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { toast } from "@/lib/localizedToast";
+import { billingCycleLabel } from "@/components/PlanBillingCycleSelect";
+import { MAX_PLAN_PURCHASE_AMOUNT_CENTS, PLAN_BILLING_CYCLE_DAYS, planBillingCycles, readPlanCyclePrices, type PlanCyclePriceRule } from "@shared/planPurchase";
+
+type CyclePriceField = { kind: "fixed" | "percent"; value: string };
 
 type PlanForm = {
   stockLimit: string;
@@ -42,6 +47,7 @@ type PlanForm = {
   price: string;
   currency: string;
   durationDays: string;
+  cyclePrices: Partial<Record<number, CyclePriceField>>;
   portCount: string;
   trafficGB: string;
   trafficMode: PlanTrafficMode;
@@ -74,6 +80,21 @@ type PlanListViewMode = "card" | "table";
 type PlanResourceKey = "hostIds" | "tunnelIds" | "forwardGroupIds";
 type ForwardGroupMode = "port" | "failover" | "chain" | "entry" | "exit";
 type PlanResourcePart = { label: string; count: number };
+
+function PlanFieldHint({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  return <TooltipProvider delayDuration={200}>
+    <Tooltip open={open} onOpenChange={setOpen}>
+      <TooltipTrigger asChild>
+        <button type="button" aria-label={text} className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={(event) => { event.preventDefault(); setOpen((current) => !current); }}>
+          <CircleHelp className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent collisionPadding={12} className="max-w-64 text-xs">{text}</TooltipContent>
+    </Tooltip>
+  </TooltipProvider>;
+}
+
 const PLAN_MANAGE_TABS = ["plans", "billing"] as const;
 const PLAN_MANAGE_TAB_ITEMS = [
   { value: "plans", label: translateText("订阅套餐"), icon: Package },
@@ -89,9 +110,10 @@ const emptyForm: PlanForm = {
   price: "0",
   currency: "CNY",
   durationDays: "30",
+  cyclePrices: {},
   portCount: "20",
   trafficGB: "0",
-  trafficMode: "both",
+  trafficMode: "inbound_outbound",
   rateLimitMbps: "0",
   maxRules: "20",
   maxConnections: "2000",
@@ -132,14 +154,8 @@ function money(cents?: number, currency = "CNY") {
 function bytes(size?: number | null) {
   const value = Number(size || 0);
   if (!value) return translateText("不限");
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let n = value;
-  let idx = 0;
-  while (n >= 1024 && idx < units.length - 1) {
-    n /= 1024;
-    idx++;
-  }
-  return `${n >= 10 || idx === 0 ? n.toFixed(0) : n.toFixed(2)} ${units[idx]}`;
+  const gigabytes = value / (1024 ** 3);
+  return `${parseFloat(gigabytes.toFixed(2))} GB`;
 }
 
 function speed(value?: number | null) {
@@ -268,7 +284,7 @@ function PlanCard({
       <div className="mt-3 space-y-2 border-t border-border/40 pt-3">
         <ProductStockBadge product={plan} />
         <PlanDetails description={plan.description}>
-        <MobileInfoRow label={translateText("价格")}>{money(plan.priceCents, plan.currency)} / {durationLabel(plan.durationDays)}</MobileInfoRow>
+        <MobileInfoRow label={translateText("价格")}>{money(planBillingCycles(plan)[0].priceCents, plan.currency)} / {durationLabel(plan.durationDays)}</MobileInfoRow>
         <MobileInfoRow label={translateText("资源")}>
           <div className="flex flex-wrap justify-end gap-1">
             {resourceParts.map((item) => (
@@ -588,6 +604,9 @@ function toForm(plan: any): PlanForm {
     price: String((Number(plan.priceCents || 0) / 100).toFixed(2)),
     currency: plan.currency || "CNY",
     durationDays: String(plan.durationDays ?? 30),
+    cyclePrices: Object.fromEntries(readPlanCyclePrices(plan.cyclePrices).map(rule => [rule.durationDays,
+      { kind: rule.kind, value: String(rule.kind === "percent" ? rule.pricePercent : rule.priceCents / 100) },
+    ])),
     portCount: String(plan.portCount ?? 20),
     trafficGB: String(Number(plan.trafficLimit || 0) / 1024 / 1024 / 1024 || 0),
     trafficMode: normalizePlanTrafficMode(plan.trafficMode),
@@ -620,6 +639,12 @@ function payload(form: PlanForm) {
     priceCents: Math.round(Number(form.price || 0) * 100),
     currency: (form.currency || "CNY").toUpperCase(),
     durationDays: ([30, 90, 180, 365, 730].includes(durationDays) ? durationDays : 30) as PlanDurationDays,
+    cyclePrices: durationDays === 30 ? PLAN_BILLING_CYCLE_DAYS.flatMap((days): PlanCyclePriceRule[] => {
+      const field = form.cyclePrices[days];
+      if (!field) return [];
+      if (field.kind === "percent") return [{ durationDays: days, kind: "percent", pricePercent: Number(field.value) }];
+      return [{ durationDays: days, kind: "fixed", priceCents: Math.round(Number(field.value) * 100) }];
+    }) : [],
     portCount: Math.max(0, Math.floor(Number(form.portCount || 0))),
     trafficLimit: Math.max(0, Math.floor(Number(form.trafficGB || 0) * 1024 * 1024 * 1024)),
     trafficMode: form.trafficMode,
@@ -654,6 +679,7 @@ export default function Plans() {
   const [assignUserId, setAssignUserId] = useState("");
   const [assignPlanId, setAssignPlanId] = useState("");
   const [assignDurationDays, setAssignDurationDays] = useState("30");
+  const [assignAllowSelfRenew, setAssignAllowSelfRenew] = useState(false);
   const [activeTab, setActiveTab] = useUrlTab<PlanManageTab>({
     values: PLAN_MANAGE_TABS,
     defaultValue: "plans",
@@ -848,6 +874,7 @@ export default function Plans() {
       setAssignUserId("");
       setAssignPlanId("");
       setAssignDurationDays("30");
+      setAssignAllowSelfRenew(false);
       utils.plans.subscriptions.invalidate();
       utils.plans.subscriptionsPage.invalidate();
       utils.users.list.invalidate();
@@ -968,6 +995,14 @@ export default function Plans() {
       return;
     }
     const data = payload(form);
+    if (Number(form.durationDays) === 30 && data.cyclePrices.some(rule => {
+      const field = form.cyclePrices[rule.durationDays];
+      return !field?.value.trim() || (rule.kind === "percent" ? !(rule.pricePercent >= 1 && rule.pricePercent <= 100)
+        : !(rule.priceCents >= 0 && rule.priceCents <= MAX_PLAN_PURCHASE_AMOUNT_CENTS));
+    })) {
+      setPlanDialogTab("settings");
+      return toast.error(translateText("请填写有效的周期价格或原价百分比（1%–100%）"));
+    }
     if (form.id) updatePlan.mutate({ id: form.id, syncExistingSubscribers: form.syncExistingSubscribers, ...data });
     else createPlan.mutate(data);
   };
@@ -999,6 +1034,7 @@ export default function Plans() {
       userId: Number(assignUserId),
       planId: Number(assignPlanId),
       durationDays,
+      allowSelfRenew: assignAllowSelfRenew,
     });
   };
   const addPlanResource = (key: PlanResourceKey, value: string) => {
@@ -1262,11 +1298,14 @@ export default function Plans() {
               <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder={translateText("例如：基础套餐")} />
             </div>
             <div className="space-y-2">
-              <Label>{translateText("价格")}</Label>
-              <Input type="number" min={0} step="0.01" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} />
+              <Label htmlFor="plan-base-price">{translateText(form.durationDays === "30" ? "月付基准价" : "价格")}</Label>
+              <Input id="plan-base-price" type="number" min={0} step="0.01" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} />
             </div>
             <div className="space-y-2">
-              <Label>{translateText("有效期")}</Label>
+              <div className="flex items-center gap-1">
+                <Label>{translateText("有效期")}</Label>
+                <PlanFieldHint text={translateText("超过一个月按月重置流量。")} />
+              </div>
               <Select value={form.durationDays} onValueChange={(durationDays) => setForm({ ...form, durationDays })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -1275,8 +1314,43 @@ export default function Plans() {
                   ))}
                 </SelectContent>
               </Select>
-              <p className="text-xs text-muted-foreground">{translateText("超过一个月按月重置流量。")}</p>
             </div>
+            {form.durationDays === "30" && (
+              <div className="col-span-full space-y-3 rounded-lg border border-border/60 p-3">
+                <Label>{translateText("付款周期定价")}</Label>
+                {PLAN_BILLING_CYCLE_DAYS.map(days => {
+                  const field = form.cyclePrices[days];
+                  const monthly = days === 30;
+                  return (
+                    <div key={days} className="grid min-w-0 grid-cols-2 items-center gap-2 sm:grid-cols-[5rem_minmax(0,1fr)_minmax(0,1fr)]">
+                      <Label htmlFor={`plan-cycle-mode-${days}`} className="col-span-2 sm:col-span-1">{billingCycleLabel(days)}</Label>
+                      <Select value={field?.kind ?? (monthly ? "base" : "off")} onValueChange={(kind) => setForm(current => ({
+                        ...current, cyclePrices: { ...current.cyclePrices, [days]: kind === "fixed" || kind === "percent" ? { kind, value: "" } : undefined },
+                      }))}>
+                        <SelectTrigger id={`plan-cycle-mode-${days}`} className="min-w-0"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value={monthly ? "base" : "off"}>{translateText(monthly ? "按基准价" : "不销售")}</SelectItem>
+                          {!monthly && <SelectItem value="fixed">{translateText("固定价格")}</SelectItem>}
+                          <SelectItem value="percent">{translateText("按原价百分比")}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      {field && <Input type="number" inputMode="decimal" step="0.01"
+                        min={field.kind === "percent" ? 1 : 0} max={field.kind === "percent" ? 100 : MAX_PLAN_PURCHASE_AMOUNT_CENTS / 100}
+                        aria-label={`${billingCycleLabel(days)} ${translateText(field.kind === "percent" ? "原价百分比" : "价格")}`}
+                        placeholder={translateText(field.kind === "percent" ? "例如 90" : "价格")}
+                        value={field.value} onChange={(event) => {
+                          const value = event.target.value;
+                          setForm(current => ({ ...current, cyclePrices: { ...current.cyclePrices, [days]: { ...field, value } } }));
+                        }} />}
+                    </div>
+                  );
+                })}
+                <div className="space-y-1 text-xs text-muted-foreground">
+                  <p>{translateText("原价为月付基准价乘以月数。输入 90 按原价的 90% 收费，输入 100 按原价收费。")}</p>
+                  <p>{translateText("启用任一较长周期后，用户每次可购买所选周期的多份。")}</p>
+                </div>
+              </div>
+            )}
             <div className="space-y-2">
               <Label>{translateText("连续端口数（0 为不限）")}</Label>
               <Input type="number" min={0} max={65535} value={form.portCount} onChange={(e) => setForm({ ...form, portCount: e.target.value })} />
@@ -1295,15 +1369,15 @@ export default function Plans() {
               <Input type="number" min={0} value={form.maxRules} onChange={(e) => setForm({ ...form, maxRules: e.target.value })} />
             </div>
             <div className="space-y-2">
-              <Label>{translateText("最大连接数")}</Label>
+              <div className="flex items-center gap-1">
+                <Label>{translateText("最大连接数")}</Label>
+                <PlanFieldHint text={translateText("按主机或隧道聚合。")} />
+              </div>
               <Input type="number" min={0} value={form.maxConnections} onChange={(e) => setForm({ ...form, maxConnections: e.target.value })} />
-              <p className="text-xs text-muted-foreground">{translateText("按主机或隧道聚合。")}</p>
             </div>
             <div className="space-y-2">
               <Label>{translateText("IP 限制")}</Label>
               <Input type="number" min={0} value={form.maxIPs} onChange={(e) => setForm({ ...form, maxIPs: e.target.value })} />
-              <p className="text-xs text-muted-foreground">{translateText("同时在线来源 IP 数，0 为不限；同用户、同入口主机的规则共享。")}</p>
-              <p className="text-xs text-muted-foreground">{translateText("持续至少 5 秒且双向累计流量达到 512 字节后计入，短时扫描不占名额。")}</p>
             </div>
             <div className="space-y-2">
               <Label>{translateText("排序")}</Label>
@@ -1595,7 +1669,10 @@ export default function Plans() {
 
       <Dialog open={assignOpen} onOpenChange={(open) => {
         setAssignOpen(open);
-        if (!open) setAssignDurationDays("30");
+        if (!open) {
+          setAssignDurationDays("30");
+          setAssignAllowSelfRenew(false);
+        }
       }}>
         <DialogContent>
           <DialogHeader>
@@ -1637,6 +1714,13 @@ export default function Plans() {
                 <div className="rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">{translateText("当前套餐有效期为 ")}{durationLabel(selectedAssignPlanDurationDays)}{translateText("，将按套餐自身周期分配；如需其他周期，请先编辑套餐。")}</div>
               )
             )}
+            <div className="flex items-center justify-between gap-3 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
+              <div className="min-w-0">
+                <Label className="text-sm font-medium">{translateText("允许用户自行续费")}</Label>
+                <p className="mt-1 text-xs text-muted-foreground">{translateText("用户续费时按当前套餐价格支付；关闭后只能由管理员续期。")}</p>
+              </div>
+              <Switch className="shrink-0" checked={assignAllowSelfRenew} onCheckedChange={setAssignAllowSelfRenew} />
+            </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAssignOpen(false)}>{translateText("取消")}</Button>

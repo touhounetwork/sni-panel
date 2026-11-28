@@ -1,9 +1,10 @@
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import {
   tunnels,
   hosts,
   InsertTunnel,
   forwardRules,
+  type ForwardRule,
   userTunnelPermissions,
   tunnelHops,
   tunnelExitNodes,
@@ -14,12 +15,13 @@ import {
   forwardGroups,
   tunnelLatencyStats,
 } from "../../drizzle/schema";
-import { executeRaw, getDatabaseKind, getDb, insertAndGetId, nowDate, queryRaw, withDatabaseTransaction } from "../dbRuntime";
+import { afterDatabaseTransactionSettled, executeRaw, getDatabaseKind, getDb, insertAndGetId, nowDate, queryRaw, withDatabaseTransaction } from "../dbRuntime";
 import { boolValue, quoteIdentifier, sqlCountAll } from "../dbCompat";
 import { combineHostPortPolicyWithRange, combinePortPolicies, isPortAllowedByPolicy, pickAvailablePort, portPolicyFrom } from "../portPolicy";
 import { releaseHostPortReservations, reserveAvailableHostPort, reserveSpecificHostPort, type HostPortReservation } from "../portReservations";
+import { isReverseTunnel } from "../../shared/tunnelDirection";
 import { getHostById } from "./hostRepository";
-import { getForwardRulesByTunnel } from "./forwardRuleRepository";
+import { getForwardRuleById, getForwardRulesByTunnel, getForwardRulesForAgent, updateForwardRule } from "./forwardRuleRepository";
 import { sqlBool } from "./repositoryUtils";
 import { mapWithConcurrency } from "../asyncPool";
 import { withResourceTaskLock } from "../keyedTaskLock";
@@ -33,7 +35,8 @@ import {
 import { resolveRuleProxyProtocolOptions } from "../gostProxyProtocol";
 import { HOST_ONLINE_TTL_MS } from "../hostHeartbeatPolicy";
 import { LINK_PROBE_FRESH_MS, LINK_PROBE_MAX_FUTURE_SKEW_MS } from "../../shared/linkProbePolicy";
-import { getSniRuleGroupKey } from "../../shared/sni";
+import { getSniRuleGroupKey, normalizeSniValue } from "../../shared/sni";
+import { pushAgentRefresh } from "../agentEvents";
 
 function databaseBool(value: unknown, fallback = false) {
   if (value === undefined || value === null || value === "") return fallback;
@@ -43,22 +46,21 @@ function databaseBool(value: unknown, fallback = false) {
   return normalized === "1" || normalized === "true";
 }
 
-// The Agent uses the tunnel row's listener for the lowest-id active runtime
-// unit. A normal GOST rule is one unit, while an SNI group is one shared unit.
-// Nginx Stream follows the same convention. ForwardX has a separate endpoint
-// allocator and is intentionally not included here.
-const SHARED_TUNNEL_PRIMARY_LISTENER_MODES = new Set([
-  "tls",
-  "wss",
-  "tcp",
-  "mtls",
-  "mwss",
-  "mtcp",
-  "nginx_stream",
-]);
+// GOST Relay carries the destination in each connection. Every rule (and
+// every SNI group, whose entry-side runtime identity is unchanged) can
+// therefore share the tunnel's exit endpoint. Nginx Stream keeps the
+// lowest-id active runtime unit convention: a normal rule is one unit, an SNI
+// group is one shared unit. ForwardX has a separate endpoint allocator.
+const SHARED_GOST_LISTENER_MODES = ["tls", "wss", "tcp", "mtls", "mwss", "mtcp"];
+export function usesSharedGostTunnelListener(tunnel: any) {
+  return !isReverseTunnel(tunnel) && SHARED_GOST_LISTENER_MODES.includes(String(tunnel?.mode || "").trim().toLowerCase());
+}
 
+export function tunnelRuleNeedsExitPort(tunnel: any) {
+  return !isReverseTunnel(tunnel) && String(tunnel?.mode || "").trim().toLowerCase() !== "forwardx";
+}
 export function usesSharedTunnelPrimaryListener(tunnel: any) {
-  return SHARED_TUNNEL_PRIMARY_LISTENER_MODES.has(String(tunnel?.mode || "").trim().toLowerCase());
+  return usesSharedGostTunnelListener(tunnel) || String(tunnel?.mode || "").trim().toLowerCase() === "nginx_stream";
 }
 
 function managedTunnelRuleUnits(
@@ -184,6 +186,7 @@ function escapeTunnelSearchToken(value: string) {
 function tunnelListCondition(input: Omit<TunnelListQuery, keyof PageRequest>) {
   const conditions: any[] = [];
   if (Number(input.ownerUserId || 0) > 0) {
+    conditions.push(eq(tunnels.connectionDirection, "forward"));
     const allowedIds = normalizeTunnelIds(input.allowedTunnelIds);
     conditions.push(allowedIds.length > 0
       ? or(eq(tunnels.userId, Number(input.ownerUserId)), inArray(tunnels.id, allowedIds))
@@ -205,12 +208,15 @@ function tunnelListCondition(input: Omit<TunnelListQuery, keyof PageRequest>) {
         tunnels.v3ServerName,
         tunnels.networkType,
         tunnels.connectHost,
+        tunnels.reverseConnectHost,
+        tunnels.connectionDirection,
         tunnels.certDomain,
       ].map((column) => sql`LOWER(COALESCE(${column}, '')) LIKE ${pattern} ESCAPE '!'`),
       ...(numeric > 0 ? [
         eq(tunnels.id, numeric),
         eq(tunnels.listenPort, numeric),
         eq(tunnels.mimicPort, numeric),
+        eq(tunnels.reverseListenPort, numeric),
       ] : []),
       sql`EXISTS (
         SELECT 1 FROM ${hosts}
@@ -464,6 +470,14 @@ export async function getTunnelsByIds(tunnelIds: number[]) {
   return rows;
 }
 
+export async function tunnelBelongsToForwardGroup(tunnelId: number) {
+  const db = await getDb();
+  if (!db) return false;
+  const rows = await db.select({ id: forwardGroupMembers.id }).from(forwardGroupMembers)
+    .where(eq(forwardGroupMembers.tunnelId, tunnelId)).limit(1);
+  return rows.length > 0;
+}
+
 export async function backfillTunnelExitGroupReferences() {
   const db = await getDb();
   if (!db) return 0;
@@ -499,7 +513,7 @@ export async function backfillTunnelExitGroupReferences() {
   const legacyTunnels = await db
     .select({ id: tunnels.id, exitHostId: tunnels.exitHostId })
     .from(tunnels)
-    .where(sql`${tunnels.exitGroupId} IS NULL`);
+    .where(and(sql`${tunnels.exitGroupId} IS NULL`, eq(tunnels.connectionDirection, "forward")));
   let updated = 0;
   for (const tunnel of legacyTunnels as any[]) {
     const exitNodes = await getTunnelExitNodes(Number(tunnel.id));
@@ -684,7 +698,176 @@ export async function deleteTunnel(id: number) {
 export async function resetForwardRulesByTunnel(tunnelId: number) {
   const db = await getDb();
   if (!db) return;
-  await db.update(forwardRules).set({ isRunning: false, updatedAt: nowDate() }).where(eq(forwardRules.tunnelId, tunnelId));
+  await db.update(forwardRules).set({ isRunning: false, updatedAt: nowDate() }).where(and(
+    eq(forwardRules.tunnelId, tunnelId), eq(forwardRules.pendingDelete, false),
+  ));
+}
+
+function directTunnelRulesBase() {
+  return and(
+    eq(forwardRules.forwardType, "gost"),
+    eq(forwardRules.pendingDelete, false),
+    eq(forwardRules.isForwardGroupTemplate, false),
+    isNull(forwardRules.forwardGroupId),
+    isNull(forwardRules.forwardGroupRuleId),
+    isNull(forwardRules.forwardGroupMemberId),
+    sql`NOT EXISTS (SELECT 1 FROM ${forwardGroupMembers} WHERE ${forwardGroupMembers.ruleId} = ${forwardRules.id})`,
+  );
+}
+
+function directTunnelEntryRules() {
+  return and(directTunnelRulesBase(), sql`TRIM(COALESCE(${forwardRules.sni}, '')) = ''`);
+}
+
+// Direct-tunnel SNI rules split at the exit (ADR-0001); the entry only forwards
+// the shared port (ADR-0002). They follow a new entry as one unit per port.
+function directTunnelSniEntryRules() {
+  return and(directTunnelRulesBase(), sql`TRIM(COALESCE(${forwardRules.sni}, '')) <> ''`);
+}
+
+/** Preserve logical rules when their tunnel moves to a different entry Agent. */
+export async function syncTunnelRuleEntryHosts(tunnelId: number, formerHostId?: number) {
+  return withDatabaseTransaction(async () => {
+    const db = await getDb();
+    const tunnel = await getTunnelById(tunnelId);
+    if (!db || !tunnel) return [];
+    const entryHostId = Number(tunnel.entryHostId);
+    // Rules on an additional entry can still serve this tunnel through its entry group.
+    const movable = (kind: ReturnType<typeof directTunnelRulesBase>) => db.select().from(forwardRules).where(and(
+      kind,
+      eq(forwardRules.tunnelId, tunnelId),
+      ne(forwardRules.hostId, entryHostId),
+      formerHostId === undefined ? undefined : eq(forwardRules.hostId, formerHostId),
+      sql`NOT EXISTS (
+        SELECT 1 FROM ${forwardGroupMembers}
+        INNER JOIN ${forwardGroups} ON ${forwardGroups.id} = ${forwardGroupMembers.groupId}
+        WHERE ${forwardGroups.id} = ${tunnel.entryGroupId ?? 0}
+          AND ${forwardGroups.groupMode} = 'entry'
+          AND ${forwardGroupMembers.memberType} = 'host'
+          AND ${forwardGroupMembers.hostId} = ${forwardRules.hostId}
+      )`,
+    )).orderBy(asc(forwardRules.id));
+    const rules = await movable(directTunnelEntryRules());
+    const sniRules = await movable(directTunnelSniEntryRules());
+    if (!rules.length && !sniRules.length) return [];
+    const entry = await getHostById(entryHostId);
+    if (!entry) return [];
+    const policy = portPolicyFrom(entry);
+    const entryRules: ForwardRule[] = await getForwardRulesForAgent(entryHostId);
+    const affectedHosts = new Set<number>();
+    for (const rule of rules) {
+      const port = Number(rule.sourcePort);
+      const enabled = databaseBool(rule.isEnabled);
+      const allowed = isPortAllowedByPolicy(port, policy);
+      const overlapsEntryRule = enabled && entryRules.some(candidate => Number(candidate.id) !== Number(rule.id)
+        && !databaseBool(candidate.pendingDelete) && databaseBool(candidate.isEnabled) && Number(candidate.sourcePort) === port);
+      const reservation = allowed && !overlapsEntryRule && enabled ? await reserveSpecificHostPort({
+        hostId: entryHostId,
+        port,
+        protocol: rule.protocol,
+        isUsed: (candidate) => isPortUsedOnHost(entryHostId, candidate, Number(rule.id), rule.protocol),
+      }) : null;
+      if (!allowed || (enabled && !reservation)) {
+        // A historical repair leaves conflicting rules visible in the deletion check.
+        if (formerHostId !== undefined) continue;
+        throw new Error(`无法迁移转发规则 ${rule.name} (#${rule.id})：新入口 ${entry.name} 的端口 ${port} 不可用`);
+      }
+      if (reservation) await afterDatabaseTransactionSettled(() => reservation.release());
+      await updateForwardRule(Number(rule.id), { hostId: entryHostId, isRunning: false });
+      affectedHosts.add(Number(rule.hostId));
+      affectedHosts.add(entryHostId);
+    }
+    for (const hostId of await moveTunnelSniRulesToEntry(tunnel, sniRules, formerHostId, entry.name)) affectedHosts.add(hostId);
+    return Array.from(affectedHosts);
+  });
+}
+
+/**
+ * Moves a tunnel's SNI rules to its new primary entry, one shared port at a
+ * time. The port must be allowed on the new entry, free of plain rules and of
+ * other resources' SNI rules, and every domain must stay unique on that port.
+ */
+async function moveTunnelSniRulesToEntry(tunnel: any, rules: ForwardRule[], formerHostId: number | undefined, entryName: string) {
+  const entryHostId = Number(tunnel.entryHostId);
+  const affectedHosts = new Set<number>();
+  if (!rules.length) return affectedHosts;
+  const entry = await getHostById(entryHostId);
+  if (!entry) return affectedHosts;
+  const policy = portPolicyFrom(entry);
+  const { getDirectTunnelSniEntryPortState, assertDirectTunnelSniEntryPortUse } = await import("../sniEntryPort");
+  const byPort = new Map<number, ForwardRule[]>();
+  for (const rule of rules) {
+    const port = Number(rule.sourcePort);
+    byPort.set(port, [...(byPort.get(port) || []), rule]);
+  }
+  for (const [port, group] of Array.from(byPort.entries()).sort((a, b) => a[0] - b[0])) {
+    const ids = group.map((rule) => Number(rule.id));
+    const enabled = group.some((rule) => databaseBool(rule.isEnabled));
+    let conflict = isPortAllowedByPolicy(port, policy) ? "" : `新入口 ${entryName} 不允许使用端口 ${port}`;
+    let reservation: HostPortReservation | null = null;
+    // The moved rules are excluded from the state query below, so check their
+    // own domains against each other first (legacy rows on different hosts).
+    const seen = new Set<string>();
+    for (const rule of group) {
+      const domain = normalizeSniValue(rule.sni) || "";
+      if (!conflict && seen.has(domain)) conflict = `待迁移的 SNI 分流规则中域名 ${domain} 重复`;
+      seen.add(domain);
+    }
+    // Only this tunnel's SNI rules already on the new entry may share its
+    // listener; rules on other entry-group members say nothing about it.
+    let shareOnEntry: number[] = [];
+    if (!conflict) {
+      for (const rule of group) {
+        const state = await getDirectTunnelSniEntryPortState({ tunnel, sourcePort: port, sni: rule.sni, excludeRuleIds: ids });
+        try {
+          assertDirectTunnelSniEntryPortUse(state, port, normalizeSniValue(rule.sni));
+        } catch (error) {
+          conflict = error instanceof Error ? error.message : `新入口 ${entryName} 的端口 ${port} 不可用`;
+          break;
+        }
+        if (!shareOnEntry.length && state.shareableRuleIds.length) {
+          const shared = await Promise.all(state.shareableRuleIds.map((id) => getForwardRuleById(id)));
+          shareOnEntry = shared.filter((row) => Number(row?.hostId) === entryHostId).map((row) => Number(row!.id));
+        }
+      }
+    }
+    // Always check and reserve the port on the new entry itself; sharing
+    // siblings already there are excluded so they don't count as a conflict.
+    if (!conflict && enabled) {
+      const exclude = [...ids, ...shareOnEntry];
+      reservation = await reserveSpecificHostPort({
+        hostId: entryHostId,
+        port,
+        protocol: group[0].protocol,
+        isUsed: (candidate) => isPortUsedOnHost(entryHostId, candidate, exclude, group[0].protocol),
+      });
+      if (!reservation) conflict = `新入口 ${entryName} 的端口 ${port} 已被占用`;
+    }
+    if (conflict) {
+      if (formerHostId !== undefined) continue;
+      throw new Error(`无法迁移 SNI 分流规则 ${group.map((rule) => `${rule.name} (#${rule.id})`).join("、")}：${conflict}`);
+    }
+    if (reservation) await afterDatabaseTransactionSettled(() => reservation!.release());
+    for (const rule of group) {
+      await updateForwardRule(Number(rule.id), { hostId: entryHostId, isRunning: false });
+      affectedHosts.add(Number(rule.hostId));
+    }
+    affectedHosts.add(entryHostId);
+  }
+  return affectedHosts;
+}
+
+export async function repairTunnelRuleEntryHostsForHost(hostId: number) {
+  const db = await getDb();
+  if (!db) return;
+  const rows = await db.selectDistinct({ id: tunnels.id }).from(forwardRules)
+    .innerJoin(tunnels, eq(tunnels.id, forwardRules.tunnelId))
+    .where(and(directTunnelRulesBase(), eq(forwardRules.hostId, hostId), ne(tunnels.entryHostId, hostId)));
+  for (const row of rows) {
+    const tunnelId = Number(row.id);
+    const affectedHosts = await withResourceTaskLock(`tunnel:${tunnelId}`, () => syncTunnelRuleEntryHosts(tunnelId, hostId));
+    for (const affectedHostId of affectedHosts) pushAgentRefresh(affectedHostId, "tunnel-rule-entry-host-repaired", { urgent: true });
+  }
 }
 
 export async function updateForwardRuleRuntimeOptionsByTunnel(tunnelId: number, data: Partial<InsertTunnel>) {
@@ -713,7 +896,7 @@ export async function updateForwardRuleRuntimeOptionsByTunnel(tunnelId: number, 
       udpOverTcpPort: forwardRules.udpOverTcpPort,
     })
     .from(forwardRules)
-    .where(eq(forwardRules.tunnelId, tunnelId));
+    .where(and(eq(forwardRules.tunnelId, tunnelId), eq(forwardRules.pendingDelete, false)));
   let changedCount = 0;
   for (const rule of rules as any[]) {
     const protocol = String(rule.protocol || "both");
@@ -956,12 +1139,15 @@ export async function findAvailableTunnelExitPort(
   const usedSniSplitterPorts = await getUsedSniSplitterPortsOnHost(exitHostId, excludedIds);
   const usedTunnelPorts = await db.select({ port: tunnels.listenPort }).from(tunnels).where(eq(tunnels.exitHostId, exitHostId));
   const usedTunnelMimicPorts = await db.select({ port: tunnels.mimicPort }).from(tunnels).where(eq(tunnels.exitHostId, exitHostId));
+  const usedReversePorts = await db.select({ port: tunnels.reverseListenPort }).from(tunnels)
+    .where(and(eq(tunnels.entryHostId, exitHostId), eq(tunnels.connectionDirection, "reverse")));
   const usedExtraTunnelPorts = await db.select({ port: tunnelExitNodes.listenPort }).from(tunnelExitNodes).where(eq(tunnelExitNodes.hostId, exitHostId));
   const usedExtraTunnelMimicPorts = await db.select({ port: tunnelExitNodes.mimicPort }).from(tunnelExitNodes).where(eq(tunnelExitNodes.hostId, exitHostId));
   const usedHopPorts = await db.select({ port: tunnelHops.listenPort }).from(tunnelHops).where(eq(tunnelHops.hostId, exitHostId));
   const usedHopMimicPorts = await db.select({ port: tunnelHops.mimicPort }).from(tunnelHops).where(eq(tunnelHops.hostId, exitHostId));
   const usedExitConds: any[] = [
     eq(tunnels.exitHostId, exitHostId),
+    notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]),
     eq(forwardRules.isForwardGroupTemplate, false),
     eq(forwardRules.isEnabled, true),
     eq(forwardRules.pendingDelete, false),
@@ -971,9 +1157,16 @@ export async function findAvailableTunnelExitPort(
     .from(forwardRules)
     .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
     .where(and(...usedExitConds));
-  const usedMappedExitConds: any[] = [eq(forwardRuleTunnelExits.exitHostId, exitHostId)];
+  const usedMappedExitConds: any[] = [
+    eq(forwardRuleTunnelExits.exitHostId, exitHostId),
+    notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]),
+  ];
   if (excludeMappingsSql) usedMappedExitConds.push(excludeMappingsSql);
-  const usedMappedExitPorts = await db.select({ port: forwardRuleTunnelExits.tunnelExitPort }).from(forwardRuleTunnelExits).where(and(...usedMappedExitConds));
+  const usedMappedExitPorts = await db.select({ port: forwardRuleTunnelExits.tunnelExitPort })
+    .from(forwardRuleTunnelExits)
+    .innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id))
+    .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
+    .where(and(...usedMappedExitConds));
   const used = new Set<number>();
   reservedPorts.forEach((port) => {
     const n = Number(port);
@@ -983,6 +1176,7 @@ export async function findAvailableTunnelExitPort(
   usedSniSplitterPorts.forEach((port) => used.add(port));
   usedTunnelPorts.forEach((r: any) => used.add(Number(r.port)));
   usedTunnelMimicPorts.forEach((r: any) => used.add(Number(r.port)));
+  usedReversePorts.forEach((r: any) => used.add(Number(r.port)));
   usedExtraTunnelPorts.forEach((r: any) => used.add(Number(r.port)));
   usedExtraTunnelMimicPorts.forEach((r: any) => used.add(Number(r.port)));
   usedHopPorts.forEach((r: any) => used.add(Number(r.port)));
@@ -994,6 +1188,28 @@ export async function findAvailableTunnelExitPort(
     if (r.port != null) used.add(Number(r.port));
   });
   return pickAvailablePort(policy, used, { start: 20000, end: 65535 });
+}
+
+export async function reserveLocalTunnelExitPort(hostId: number, current?: any) {
+  const protocol = "both";
+  const sameEndpoint = Number(current?.exitHostId) === hostId;
+  const currentPort = sameEndpoint ? Number(current.listenPort || 0) : 0;
+  if (currentPort > 0) {
+    const reservation = await reserveSpecificHostPort({
+      hostId, port: currentPort, protocol,
+      isUsed: (port) => isPortUsedOnHost(hostId, port, undefined, protocol, Number(current.id)),
+    });
+    if (reservation) return reservation;
+  }
+  return reserveAvailableHostPort({
+    hostId, protocol,
+    findPort: async (processReservedPorts) => {
+      const used = await getUsedPortsOnHost(hostId, undefined, protocol);
+      for (const port of processReservedPorts) used.add(port);
+      return pickAvailablePort(portPolicyFrom(null), used, { start: 20000, end: 65535 });
+    },
+    isUsed: (port) => isPortUsedOnHost(hostId, port, undefined, protocol),
+  });
 }
 
 /**
@@ -1123,12 +1339,10 @@ export async function reserveTunnelListenerPort(
   if (excludeRuleIds == null && tunnelId > 0) {
     const db = await getDb();
     if (db) {
-      // A tunnel listener may be shared by the Agent's primary runtime unit,
-      // but secondary units still own independent exit ports. Excluding all
-      // rules here (the old fallback) made a stale secondary exit port
-      // invisible during listener allocation and allowed a collision.  Only
-      // exempt the lowest-id active runtime unit, including every rule in a
-      // primary SNI group.
+      // Nginx's first active runtime unit (a normal rule, or every rule in
+      // an SNI group) can share its listener; other Nginx units still reserve
+      // independent ports. GOST rule exit fields are endpoint references and
+      // are excluded from occupancy queries altogether.
       const rows = await db.select({
         id: forwardRules.id,
         tunnelId: forwardRules.tunnelId,
@@ -1210,6 +1424,8 @@ export async function ensureTunnelListenerPortPolicy(
     excludeRuleIds?: number | number[];
     protocol?: unknown;
     syncSharedPrimaryRule?: boolean;
+    /** Ports the repaired listener must avoid, e.g. an exit-side SNI splitter not visible through rule hosts. */
+    reservedPorts?: number[];
   } = {},
 ): Promise<{
   tunnel: any;
@@ -1228,6 +1444,7 @@ export async function ensureTunnelListenerPortPolicy(
     currentPort,
     excludeRuleIds: options.excludeRuleIds,
     protocol: options.protocol ?? "both",
+    reservedPorts: options.reservedPorts,
   });
   if (!reservation) return null;
 
@@ -1304,13 +1521,24 @@ export async function syncTunnelListenerPortReferences(
     isForwardGroupTemplate: forwardRules.isForwardGroupTemplate,
     forwardType: forwardRules.forwardType,
   }).from(forwardRules).where(eq(forwardRules.tunnelId, tunnelId));
-  const primaryRuleIds = primaryManagedTunnelRuleIds(rules as any[]);
-  if (primaryRuleIds.length > 0) {
+  const tunnel = await getTunnelById(tunnelId);
+  // Shared GOST endpoints: every rule (enabled or not) references the tunnel
+  // listener. Nginx Stream: only the primary runtime unit (a normal rule, or
+  // every rule of the primary SNI group) follows the tunnel listener.
+  const targetRuleIds = usesSharedGostTunnelListener(tunnel)
+    ? (rules as any[])
+      .filter((rule) => !databaseBool(rule.pendingDelete)
+        && !databaseBool(rule.isForwardGroupTemplate)
+        && String(rule.forwardType || "").trim().toLowerCase() === "gost")
+      .map((rule) => Number(rule.id))
+      .filter((ruleId) => ruleId > 0)
+    : primaryManagedTunnelRuleIds(rules as any[]);
+  if (targetRuleIds.length > 0) {
     await db.update(forwardRules).set({
       tunnelExitPort: listenPort,
       isRunning: false,
       updatedAt: nowDate(),
-    } as any).where(inArray(forwardRules.id, primaryRuleIds));
+    } as any).where(inArray(forwardRules.id, targetRuleIds));
   }
 }
 
@@ -1324,10 +1552,13 @@ export async function syncTunnelListenerPortReferences(
  * rows normally stay untouched as well; callers restoring a tunnel can opt
  * into reconciling rows marked `disabledByTunnel` before they are enabled.
  *
- * GOST and Nginx Stream have one shared primary listener per tunnel. The
- * lowest-id active runtime unit is the primary and must point at
- * `tunnel.listenPort`. A normal rule is one unit, while all SNI rules with the
- * same tunnel and source port form one unit and share an exit port.
+ * Every GOST rule follows the shared tunnel endpoint; SNI groups still get
+ * their exit-side splitter port reconciled per unit. Nginx Stream keeps its
+ * first-runtime-unit listener (a normal rule is one unit, while all SNI rules
+ * with the same tunnel and source port form one unit and share an exit port)
+ * and independent secondary ports. ForwardX only reconciles SNI units here.
+ * Reverse tunnels have no rule-level exit port. Extra endpoint mappings are
+ * reconciled separately.
  */
 export async function reconcileTunnelRulePrimaryExitPorts(
   tunnelInput: any,
@@ -1350,7 +1581,9 @@ export async function reconcileTunnelRulePrimaryExitPorts(
   if (!Number.isInteger(tunnelId) || tunnelId <= 0) return { processed: 0, changed: 0 };
   const tunnel = await getTunnelById(tunnelId) || tunnelInput;
   const mode = String(tunnel?.mode || "").trim().toLowerCase();
-  if (!tunnel) return { processed: 0, changed: 0 };
+  // ForwardX keeps SNI-unit reconciliation (splitter ports) below; reverse
+  // tunnels never use rule-level exit ports.
+  if (!tunnel || isReverseTunnel(tunnel)) return { processed: 0, changed: 0 };
   const hostId = Number(options.hostId || tunnel?.exitHostId || 0);
   const listenPort = Number(options.listenPort ?? tunnel?.listenPort ?? 0);
   if (!Number.isInteger(hostId) || hostId <= 0) return { processed: 0, changed: 0 };
@@ -1369,7 +1602,11 @@ export async function reconcileTunnelRulePrimaryExitPorts(
   const activeRuleIds = units
     .flatMap((unit) => unit.map((rule) => Number(rule.id || 0)))
     .filter((id) => id > 0);
-  const sharedPrimaryUnit = usesSharedTunnelPrimaryListener(tunnel) ? units[0] || null : null;
+  // GOST relay exits are tunnel-level: every unit points at the listener and
+  // needs no rule-level reservation (the listener is the tunnel's own).
+  const sharedGostEndpoint = usesSharedGostTunnelListener(tunnel);
+  if (sharedGostEndpoint && listenPort <= 0) throw new Error("隧道缺少有效的出口监听端口");
+  const sharedPrimaryUnit = !sharedGostEndpoint && usesSharedTunnelPrimaryListener(tunnel) ? units[0] || null : null;
   const reservedPorts: number[] = [];
   const heldReservations: HostPortReservation[] = [];
   const callerReservations = Array.isArray(options.reservations)
@@ -1389,11 +1626,54 @@ export async function reconcileTunnelRulePrimaryExitPorts(
   let changed = 0;
   const db = await getDb();
   if (!db) return { processed: 0, changed: 0 };
+  const reserveSniSplitterPortForUnit = async (unit: any[]) => {
+    const previousSplitterPort = unit
+      .map((rule) => Number(rule.sniSplitterPort || 0))
+      .find((port) => Number.isInteger(port) && port > 0 && port <= 65535) || 0;
+    const splitterReservation = await reserveTunnelExitPort({
+      hostId,
+      preferredStart: host.portRangeStart,
+      preferredEnd: host.portRangeEnd,
+      currentPort: previousSplitterPort,
+      reservedPorts: sharedGostEndpoint && listenPort > 0 && !reservedPorts.includes(listenPort)
+        ? [...reservedPorts, listenPort] : reservedPorts,
+      excludeRuleIds: activeRuleIds,
+      protocol: "both",
+    });
+    if (!splitterReservation) {
+      throw new Error(`出口 Agent ${host.name || hostId} 已无可用 SNI 分流器端口`);
+    }
+    heldReservations.push(splitterReservation);
+    const port = Number(splitterReservation.port);
+    if (!reservedPorts.includes(port)) reservedPorts.push(port);
+    return port;
+  };
 
   try {
     for (const unit of units) {
       const unitRuleIds = unit.map((rule) => Number(rule.id || 0)).filter((id) => id > 0);
       if (unitRuleIds.length === 0) continue;
+      if (sharedGostEndpoint) {
+        const nextSplitterPort = options.reconcileSniSplitterPorts && getSniRuleGroupKey(unit[0])
+          ? await reserveSniSplitterPortForUnit(unit)
+          : null;
+        const changedRuleIds = unit
+          .filter((rule) => (
+            Number(rule.tunnelExitPort || 0) !== listenPort
+            || (nextSplitterPort !== null && Number(rule.sniSplitterPort || 0) !== nextSplitterPort)
+          ))
+          .map((rule) => Number(rule.id || 0))
+          .filter((id) => id > 0);
+        if (changedRuleIds.length === 0) continue;
+        await db.update(forwardRules).set({
+          tunnelExitPort: listenPort,
+          ...(nextSplitterPort !== null ? { sniSplitterPort: nextSplitterPort } : {}),
+          isRunning: false,
+          updatedAt: nowDate(),
+        } as any).where(inArray(forwardRules.id, changedRuleIds));
+        changed += changedRuleIds.length;
+        continue;
+      }
       const isSharedPrimary = unit === sharedPrimaryUnit;
       const previousPort = unit
         .map((rule) => Number(rule.tunnelExitPort || 0))
@@ -1454,27 +1734,9 @@ export async function reconcileTunnelRulePrimaryExitPorts(
       if (isSharedPrimary && nextPort !== preferredPort) {
         throw new Error(`隧道监听端口 ${preferredPort} 无法复用`);
       }
-      let nextSplitterPort: number | null = null;
-      if (options.reconcileSniSplitterPorts && getSniRuleGroupKey(unit[0])) {
-        const previousSplitterPort = unit
-          .map((rule) => Number(rule.sniSplitterPort || 0))
-          .find((port) => Number.isInteger(port) && port > 0 && port <= 65535) || 0;
-        const splitterReservation = await reserveTunnelExitPort({
-          hostId,
-          preferredStart: host.portRangeStart,
-          preferredEnd: host.portRangeEnd,
-          currentPort: previousSplitterPort,
-          reservedPorts,
-          excludeRuleIds: activeRuleIds,
-          protocol: "both",
-        });
-        if (!splitterReservation) {
-          throw new Error(`出口 Agent ${host.name || hostId} 已无可用 SNI 分流器端口`);
-        }
-        heldReservations.push(splitterReservation);
-        nextSplitterPort = Number(splitterReservation.port);
-        if (!reservedPorts.includes(nextSplitterPort)) reservedPorts.push(nextSplitterPort);
-      }
+      const nextSplitterPort = options.reconcileSniSplitterPorts && getSniRuleGroupKey(unit[0])
+        ? await reserveSniSplitterPortForUnit(unit)
+        : null;
       const changedRuleIds = unit
         .filter((rule) => (
           Number(rule.tunnelExitPort || 0) !== nextPort
@@ -1512,7 +1774,10 @@ export async function isTunnelListenPortUsed(exitHostId: number, listenPort: num
     eq(tunnelHops.hostId, exitHostId),
     sql`(${tunnelHops.listenPort} = ${listenPort} OR ${tunnelHops.mimicPort} = ${listenPort})`,
   ));
-  return rows.some((row: any) => row.id !== excludeTunnelId)
+  const reverseRows = await db.select({ id: tunnels.id }).from(tunnels).where(and(
+    eq(tunnels.entryHostId, exitHostId), eq(tunnels.reverseListenPort, listenPort), eq(tunnels.connectionDirection, "reverse"),
+  ));
+  return [...rows, ...reverseRows].some((row: any) => Number(row.id) !== Number(excludeTunnelId))
     || extraRows.some((row: any) => row.tunnelId !== excludeTunnelId)
     || hopRows.some((row: any) => row.tunnelId !== excludeTunnelId);
 }
@@ -1554,8 +1819,15 @@ async function allocateTunnelMimicPort(
 }
 
 export async function ensureForwardXMimicPorts(tunnelInput: any, hopsInput: any[] = [], exitNodesInput: any[] = []) {
+  // Acquire the database connection before joining the in-flight allocator.
+  // A heartbeat may otherwise wait for SQLite while a tunnel edit holding
+  // that connection waits for the heartbeat's allocation promise.
+  return withDatabaseTransaction(() => ensureForwardXMimicPortsInTransaction(tunnelInput, hopsInput, exitNodesInput));
+}
+
+async function ensureForwardXMimicPortsInTransaction(tunnelInput: any, hopsInput: any[], exitNodesInput: any[]) {
   const tunnelId = Number(tunnelInput?.id || 0);
-  if (tunnelId <= 0) {
+  if (tunnelId <= 0 || isReverseTunnel(tunnelInput)) {
     return { tunnel: tunnelInput, hops: hopsInput, exitNodes: exitNodesInput, changed: false };
   }
   const existing = mimicPortAllocationLocks.get(tunnelId);
@@ -1874,6 +2146,7 @@ export async function getUsedPortsOnHost(
 
   const usedPrimaryExitConds: any[] = [
     eq(tunnels.exitHostId, hostId),
+    notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]),
     eq(forwardRules.isForwardGroupTemplate, false),
     eq(forwardRules.isEnabled, true),
     eq(forwardRules.pendingDelete, false),
@@ -1881,7 +2154,10 @@ export async function getUsedPortsOnHost(
   if (excludeRuleExitPorts && excludeRulesSql) usedPrimaryExitConds.push(excludeRulesSql);
   if (protocolCond) usedPrimaryExitConds.push(protocolCond);
 
-  const usedExitConds: any[] = [eq(forwardRuleTunnelExits.exitHostId, hostId)];
+  const usedExitConds: any[] = [
+    eq(forwardRuleTunnelExits.exitHostId, hostId),
+    notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]),
+  ];
   if (excludeRuleExitPorts && excludeMappingsSql) usedExitConds.push(excludeMappingsSql);
   if (protocolCond) usedExitConds.push(protocolCond);
 
@@ -1893,6 +2169,7 @@ export async function getUsedPortsOnHost(
     usedTunnels,
     usedExtraTunnelNodes,
     usedHops,
+    usedReverseListeners,
   ] = await Promise.all([
     db.select({ port: forwardRules.sourcePort }).from(forwardRules).where(and(...usedRuleConds)),
     getUsedSniSplitterPortsOnHost(hostId, excludedIds),
@@ -1903,6 +2180,7 @@ export async function getUsedPortsOnHost(
     db.select({ port: forwardRuleTunnelExits.tunnelExitPort })
       .from(forwardRuleTunnelExits)
       .innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id))
+      .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
       .where(and(...usedExitConds)),
     db.select({ id: tunnels.id, listenPort: tunnels.listenPort, mimicPort: tunnels.mimicPort })
       .from(tunnels)
@@ -1913,6 +2191,8 @@ export async function getUsedPortsOnHost(
     db.select({ tunnelId: tunnelHops.tunnelId, listenPort: tunnelHops.listenPort, mimicPort: tunnelHops.mimicPort })
       .from(tunnelHops)
       .where(eq(tunnelHops.hostId, hostId)),
+    db.select({ id: tunnels.id, port: tunnels.reverseListenPort }).from(tunnels)
+      .where(and(eq(tunnels.entryHostId, hostId), eq(tunnels.connectionDirection, "reverse"))),
   ]);
 
   const used = new Set<number>();
@@ -1924,6 +2204,9 @@ export async function getUsedPortsOnHost(
   usedSniSplitters.forEach((port) => addPort(port));
   usedPrimaryExits.forEach((row: any) => addPort(row.port));
   usedMappedExits.forEach((row: any) => addPort(row.port));
+  usedReverseListeners.forEach((row: any) => {
+    if (Number(row.id) !== excludedTunnelId) addPort(row.port);
+  });
   usedTunnels.forEach((row: any) => {
     if (Number(row.id) === excludedTunnelId) return;
     addPort(row.listenPort);
@@ -1979,8 +2262,13 @@ export async function isPortUsedOnHost(
   if ((Number(r[0]?.count) || 0) > 0) return true;
   const splitterPorts = await getUsedSniSplitterPortsOnHost(hostId, excludedIds);
   if (splitterPorts.has(Number(sourcePort))) return true;
+  const reverseListeners = await db.select({ id: tunnels.id }).from(tunnels).where(and(
+    eq(tunnels.entryHostId, hostId), eq(tunnels.reverseListenPort, sourcePort), eq(tunnels.connectionDirection, "reverse"),
+  ));
+  if (reverseListeners.some((row: any) => Number(row.id) !== excludedTunnelId)) return true;
   const primaryExitConds: any[] = [
     eq(tunnels.exitHostId, hostId),
+    notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]),
     eq(forwardRules.tunnelExitPort, sourcePort),
     eq(forwardRules.isForwardGroupTemplate, false),
     eq(forwardRules.isEnabled, true),
@@ -1997,6 +2285,7 @@ export async function isPortUsedOnHost(
   if ((Number(primaryExitRows[0]?.count) || 0) > 0) return true;
   const exitConds: any[] = [
     eq(forwardRuleTunnelExits.exitHostId, hostId),
+    notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]),
     eq(forwardRuleTunnelExits.tunnelExitPort, sourcePort),
   ];
   if (excludeRuleExitPorts && excludedIds.length > 0) {
@@ -2006,6 +2295,7 @@ export async function isPortUsedOnHost(
   const exitRows = await db.select({ count: sqlCountAll() })
     .from(forwardRuleTunnelExits)
     .innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id))
+    .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
     .where(and(...exitConds));
   if ((Number(exitRows[0]?.count) || 0) > 0) return true;
   const tunnelRows = await db.select({ id: tunnels.id, listenPort: tunnels.listenPort, mimicPort: tunnels.mimicPort }).from(tunnels).where(and(
@@ -2409,6 +2699,10 @@ export async function syncTunnelExitGroupEndpoints(
         heldReservations.length = 0;
         await mapWithConcurrency(mappedRules as any[], 8, async (rule) => {
           const ruleId = Number(rule.id || 0);
+          if (usesSharedGostTunnelListener(refreshedTunnel)) {
+            await reconcileForwardRuleTunnelExits(rule, refreshedTunnel);
+            return;
+          }
           const preferredPorts = ruleExitPortsByHostId.get(ruleId) || new Map<number, number>();
           // The primary managed rule shares the tunnel listener. When an exit
           // group changes its primary host, prefer the newly planned listener
@@ -2589,11 +2883,38 @@ export async function reconcileForwardRuleTunnelExits(
   const tunnelId = Number(tunnel?.id || rule?.tunnelId || 0);
   if (!ruleId || !tunnelId) return [];
   return withResourceTaskLock(`rule-tunnel-exits:${ruleId}`, async () => {
+  // Shared GOST endpoints: every rule (normal or SNI group member) follows
+  // the tunnel listener; extra endpoints map to their own listeners.
+  if (usesSharedGostTunnelListener(tunnel)) {
+    const listenPort = Number(tunnel.listenPort || 0);
+    if (listenPort <= 0) throw new Error("隧道缺少有效的出口监听端口");
+    if (Number(rule.tunnelExitPort || 0) !== listenPort) {
+      const database = await getDb();
+      if (database) await database.update(forwardRules).set({
+        tunnelExitPort: listenPort, isRunning: false, updatedAt: nowDate(),
+      } as any).where(eq(forwardRules.id, ruleId));
+      rule.tunnelExitPort = listenPort;
+      rule.isRunning = false;
+    }
+    const endpoints = databaseBool(tunnel.loadBalanceEnabled)
+      ? (await getTunnelExitEndpoints(tunnel)).filter((endpoint) => !endpoint.primary) : [];
+    const nextRows = endpoints.map((endpoint) => ({
+      tunnelId, exitNodeId: Number(endpoint.exitNodeId), exitSeq: Number(endpoint.seq),
+      exitHostId: Number(endpoint.hostId), tunnelExitPort: Number(endpoint.listenPort),
+    }));
+    const existing = await getForwardRuleTunnelExits(ruleId);
+    const key = (rows: any[]) => JSON.stringify(rows.map((row) => [
+      Number(row.exitNodeId), Number(row.exitSeq), Number(row.exitHostId), Number(row.tunnelExitPort),
+    ]).sort((a, b) => a[0] - b[0]));
+    if (key(existing) !== key(nextRows)) await replaceForwardRuleTunnelExits(ruleId, nextRows);
+    return nextRows;
+  }
   /*
-   * The lowest-id active runtime unit is the primary route for every managed
-   * GOST/Nginx tunnel. A normal rule is one unit; SNI rules with the same
-   * tunnel and source port form one shared unit. Every rule in the primary
-   * unit must follow the tunnel endpoint's listenPort.
+   * Nginx Stream's lowest-id active runtime unit is its primary route. A
+   * normal rule is one unit; SNI rules with the same tunnel and source port
+   * form one shared unit. Every rule in the primary unit must follow the
+   * tunnel endpoint's listenPort. Reconcile it here as well as secondary
+   * mappings so every call site shares the same invariant.
    *
    * Values read from SQLite/MySQL are not guaranteed to have the same boolean
    * representation. Do not use a double-negation for active-rule selection:
@@ -2639,7 +2960,22 @@ export async function reconcileForwardRuleTunnelExits(
       }
     }
   }
-  if (String((tunnel as any)?.mode || "").toLowerCase() === "forwardx") {
+  if (!tunnelRuleNeedsExitPort(tunnel)) {
+    // Clear legacy fields for transports without per-rule exit listeners.
+    // ForwardX SNI groups keep their exit-side port bookkeeping (reconciled
+    // per SNI unit by reconcileTunnelRulePrimaryExitPorts).
+    if (Number(rule?.tunnelExitPort || 0) > 0 && !getSniRuleGroupKey(rule)) {
+      const db = await getDb();
+      if (db) {
+        await db.update(forwardRules).set({
+          tunnelExitPort: null,
+          isRunning: false,
+          updatedAt: nowDate(),
+        } as any).where(eq(forwardRules.id, ruleId));
+      }
+      rule.tunnelExitPort = null;
+      rule.isRunning = false;
+    }
     await clearForwardRuleTunnelExits(ruleId);
     return [];
   }

@@ -285,6 +285,8 @@ export const hosts = table("hosts", {
   agentUpgradeRequestedAt: epoch("agentUpgradeRequestedAt"),
   purchasedAt: epoch("purchasedAt"),
   stoppedAt: epoch("stoppedAt"),
+  renewalCostCents: bigint("renewalCostCents", { mode: "number" }),
+  renewalCurrency: varchar("renewalCurrency", { length: 3 }),
   // Host billing calendar. The legacy stoppedAt value remains the source of
   // truth; these fields only control optional automatic cycle extension.
   billingCycleMonths: int("billingCycleMonths").notNull().default(1),
@@ -582,6 +584,11 @@ export const tunnels = table("tunnels", {
   mode: varchar("mode", { length: 32 }).notNull().default("tls"), // forwardx | tls | wss | tcp | mtls | mwss | mtcp | nginx_stream
   relayMode: varchar("relayMode", { length: 16 }).notNull().default("chain"), // chain | failover
   forwardxVersion: varchar("forwardxVersion", { length: 8 }).notNull().default("v1"),
+  connectionDirection: varchar("connectionDirection", { length: 8 }).notNull().default("forward"),
+  reverseConnectHost: text("reverseConnectHost"),
+  reverseListenPort: int("reverseListenPort").notNull().default(0),
+  reverseCertPem: text("reverseCertPem"),
+  reverseKeyPem: text("reverseKeyPem"),
   // V3 outer-transport options (null for v1/v2 tunnels).
   v3Transport: varchar("v3Transport", { length: 8 }),
   v3Host: text("v3Host"),
@@ -971,8 +978,14 @@ export type InsertIpGeoCache = typeof ipGeoCache.$inferInsert;
 export const agentTokens = table("agent_tokens", {
   id: serial("id"),
   token: text("token").notNull().unique(),
+  discoveryRegistrationId: varchar("discoveryRegistrationId", { length: 64 }).unique(),
+  firstOnlineAt: epoch("firstOnlineAt"),
   hostId: int("hostId"),
   description: text("description"),
+  registrationMode: varchar("registrationMode", { length: 16 }).notNull().default("single"),
+  maxRegistrations: int("maxRegistrations").notNull().default(1),
+  registrationExpiresAt: epoch("registrationExpiresAt"),
+  usedRegistrations: int("usedRegistrations").notNull().default(0),
   isUsed: boolean("isUsed").notNull().default(false),
   sortOrder: int("sortOrder").notNull().default(0),
   userId: int("userId").notNull(),
@@ -1037,6 +1050,8 @@ export const paymentOrders = table("payment_orders", {
   status: varchar("status", { length: 32 }).notNull().default("pending"), // pending | paid | completed | expired | cancelled | failed
   subject: text("subject").notNull(),
   amountCents: bigint("amountCents", { mode: "number" }).notNull(),
+  baseAmountCents: bigint("baseAmountCents", { mode: "number" }).notNull().default(0),
+  feeAmountCents: bigint("feeAmountCents", { mode: "number" }).notNull().default(0),
   currency: varchar("currency", { length: 16 }).notNull().default("CNY"),
   tradeNo: text("tradeNo"),
   payUrl: text("payUrl"),
@@ -1044,6 +1059,8 @@ export const paymentOrders = table("payment_orders", {
   orderType: varchar("orderType", { length: 32 }).notNull().default("balance"), // balance | plan | test
   planId: int("planId"),
   subscriptionId: int("subscriptionId"),
+  planQuantity: int("planQuantity").notNull().default(1),
+  planDurationDays: int("planDurationDays"), // Purchased total duration; null for legacy orders.
   discountCodeId: int("discountCodeId"),
   discountConsumed: boolean("discountConsumed").notNull().default(false),
   stockReserved: boolean("stockReserved").notNull().default(false),
@@ -1067,6 +1084,7 @@ export const subscriptionPlans = table("subscription_plans", {
   id: serial("id"),
   name: text("name").notNull(),
   description: text("description"),
+  cyclePrices: text("cyclePrices"), // Additional billing cycles as JSON. Base price and duration remain the defaults.
   stockLimit: int("stockLimit").notNull().default(0),
   stockUsed: int("stockUsed").notNull().default(0),
   priceCents: bigint("priceCents", { mode: "number" }).notNull().default(0),
@@ -1134,6 +1152,8 @@ export const userSubscriptions = table("user_subscriptions", {
   planId: int("planId").notNull(),
   status: varchar("status", { length: 32 }).notNull().default("active"), // active | expired | cancelled
   source: varchar("source", { length: 32 }).notNull().default("admin"), // admin | payment | balance | redeem
+  // Administrative grants may explicitly allow the owner to renew at the plan price.
+  allowSelfRenew: boolean("allowSelfRenew").notNull().default(false),
   paymentOrderNo: text("paymentOrderNo"),
   planSnapshot: text("planSnapshot"),
   portRangeStart: int("portRangeStart"),

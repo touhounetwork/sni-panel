@@ -72,6 +72,7 @@ import {
   syncTunnelExitGroupEndpoints,
   updateTunnel,
   usesSharedTunnelPrimaryListener,
+  usesSharedGostTunnelListener,
 } from "./tunnelRepository";
 import { setUserForwardAccess } from "./userRepository";
 import { findTrafficBillingResourceForRule, settleTrafficBillingRuleOnDelete, trafficBillingResourceCandidatesForRule } from "./trafficBillingRepository";
@@ -105,6 +106,8 @@ import { normalizePositiveIds, normalizeSniValue, sqlBool } from "./repositoryUt
 import { normalizeExitGroupStrategy } from "@shared/exitStrategy";
 import { forwardGroupRouteMembers } from "../../shared/forwardGroup";
 import { getLastAuthenticatedAgentActivity } from "../agentActivity";
+import { queryLatestHistoryRows } from "./latencyHistoryRepository";
+import { setBoundedMapValue } from "../boundedCache";
 import { assertNoDirectSelfForwardLoop } from "../directForwardLoop";
 import { hostTrafficExcluded } from "../../shared/hostTrafficPolicy";
 import { getTrafficExcludedHostIds } from "../hostTrafficPolicy";
@@ -159,6 +162,10 @@ type SyncForwardGroupRulesOptions = {
   preserveRuntime?: boolean;
   deferRefresh?: boolean;
   prioritizeTemplateRuleId?: number;
+  // Scoped reconciliation is supported for failover templates. Topology edits
+  // still use a full group sync.
+  templateRuleId?: number;
+  preservePendingRuntime?: boolean;
 };
 
 // One sync only: never share host availability or port-policy snapshots across
@@ -166,6 +173,7 @@ type SyncForwardGroupRulesOptions = {
 type ForwardGroupSyncResources = {
   hosts: Map<number, Awaited<ReturnType<typeof getHostById>>>;
   tunnels: Map<number, any>;
+  childByMemberTemplate?: Map<string, any>;
 };
 
 async function loadForwardGroupSyncResources(members: any[]): Promise<ForwardGroupSyncResources> {
@@ -514,6 +522,10 @@ function childRuleRuntimeConfigEqual(existing: any, payload: any) {
 function canPreserveChildRuleRuntime(existing: any, payload: any, options: SyncForwardGroupRulesOptions, host?: any) {
   if (!options.preserveRuntime || dbBool(existing?.pendingDelete)
     || !childRuleRuntimeConfigEqual(existing, payload)) return false;
+  // Failover children already describe the desired configuration even before
+  // the first ACK. Agent reconciliation retries stopped listeners; rewriting
+  // the same config here races ACKs and starts a new dispatch on every sweep.
+  if (options.preservePendingRuntime) return true;
   // Disabled, stopped children are already converged. Enabled children on an
   // available host must still be re-dispatched if the Agent reports them stopped.
   if (!dbBool(payload.isEnabled)) return !dbBool(existing.isRunning);
@@ -690,6 +702,27 @@ function forwardGroupRecoverDelayMs(group: any) {
 }
 
 const forwardGroupRuleProbeFreshMs = FORWARD_GROUP_AGENT_HEALTH_FRESHNESS_TTL_MS;
+
+// Only an actual configuration dispatch starts a grace period, never a health
+// evaluation or an unchanged maintenance sync. This is deliberately bounded;
+// eviction/restart falls back to the usual health checks rather than hiding a
+// stopped rule indefinitely.
+const pendingRuleSync = new Map<number, number>();
+// Local ADR-0006/0008/0010: the sync-confirmation grace only applies where the
+// generic evaluator already judges ordinary rules one by one (e.g. tunnel
+// failover groups). Host failover groups use entry health, and every group's
+// SNI rules keep their full-configuration confirmation instead.
+function usesForwardGroupRuleSyncPending(group: any, rule: any) {
+  return groupModeOf(group) === "failover" && !usesHostFailoverEntryHealth(group) && !normalizeSniValue(rule?.sni);
+}
+export async function markForwardGroupRulesSyncPending(ruleIds: number[]) {
+  await afterDatabaseCommit(() => {
+    const since = Math.floor(Date.now() / 1000) * 1000;
+    for (const id of ruleIds) {
+      setBoundedMapValue(pendingRuleSync, id, since, 20_000);
+    }
+  });
+}
 
 function freshForwardGroupRuleProbe(stat: any, now: Date) {
   const recordedAt = toDate(stat?.recordedAt);
@@ -2370,6 +2403,7 @@ async function targetHostIdForMember(member: ForwardGroupMemberInput) {
   if (!member.tunnelId) throw new Error("Forward group member tunnel is required");
   const tunnel = await getTunnelById(Number(member.tunnelId));
   if (!tunnel) throw new Error("Tunnel does not exist");
+  if (tunnel.connectionDirection === "reverse") throw new Error("反向隧道暂不支持加入转发组");
   return Number(tunnel.entryHostId);
 }
 
@@ -3149,7 +3183,8 @@ async function preferredSharedTunnelListenPortForChild(tunnel: any, ruleId: numb
   if (!usesSharedTunnelPrimaryListener(tunnel)) return null;
   const tunnelId = Number(tunnel?.id || 0);
   const listenPort = Number(tunnel?.listenPort || 0);
-  if (tunnelId <= 0 || listenPort <= 0 || !dbBool(enabled, true)) return null;
+  if (tunnelId <= 0 || listenPort <= 0 || (!usesSharedGostTunnelListener(tunnel) && !dbBool(enabled, true))) return null;
+  if (usesSharedGostTunnelListener(tunnel)) return listenPort;
   const rules = await getForwardRulesByTunnel(tunnelId);
   const activeIds = (rules as any[])
     .filter((candidate) => (
@@ -3170,7 +3205,9 @@ async function preferredSharedTunnelListenPortForChild(tunnel: any, ruleId: numb
 }
 
 async function ensureMemberRuleForTemplate(group: any, templateRule: any, member: any, options: SyncForwardGroupRulesOptions = {}, resources?: ForwardGroupSyncResources) {
-  const existing = await existingChildRule(Number(templateRule.id), Number(member.id));
+  const existing = resources?.childByMemberTemplate
+    ? resources.childByMemberTemplate.get(`${Number(templateRule.id)}:${Number(member.id)}`)
+    : await existingChildRule(Number(templateRule.id), Number(member.id));
   const enabled = dbBool(group?.isEnabled) && dbBool(templateRule?.isEnabled) && dbBool(member?.isEnabled);
   if (!enabled) {
     if (existing && (await getProtectedForwardGroupRuleIds(Number(group.id))).has(Number(existing.id))) return Number(existing.id);
@@ -3186,7 +3223,14 @@ async function ensureMemberRuleForTemplate(group: any, templateRule: any, member
   await assertEntryPortAllowed(member, Number(templateRule.sourcePort), resources);
   const groupMode = groupModeOf(group);
   const templateSni = normalizeSniValue((templateRule as any).sni);
-  const shareablePortRuleIds = (groupMode === "port" || groupMode === "failover") && templateSni
+  // A failover child keeping its own listener does not need a new occupancy
+  // check; shared SNI entry ports still use the local shareable-port rules.
+  const sameListener = groupMode === "failover" && !!existing && Number(existing.hostId) === hostId
+    && Number(existing.sourcePort) === Number(templateRule.sourcePort)
+    && String(existing.protocol) === String(templateRule.protocol)
+    // Switching between SNI and an ordinary listener changes port sharing.
+    && !!normalizeSniValue(existing.sni) === !!templateSni;
+  const shareablePortRuleIds = !sameListener && (groupMode === "port" || groupMode === "failover") && templateSni
     ? (await getForwardGroupSniEntryPortState({
       groupId: Number(group.id),
       sourcePort: Number(templateRule.sourcePort),
@@ -3195,7 +3239,7 @@ async function ensureMemberRuleForTemplate(group: any, templateRule: any, member
       excludeRuleIds: normalizePositiveIds([Number(templateRule.id), Number(existing?.id || 0)]),
     })).shareableRuleIds
     : [];
-  const used = await isHostPortUnavailableForGroupChildExplicitUse(
+  const used = !sameListener && await isHostPortUnavailableForGroupChildExplicitUse(
     hostId,
     Number(templateRule.sourcePort),
     normalizePositiveIds([
@@ -3403,6 +3447,7 @@ async function ensureMemberRuleForTemplate(group: any, templateRule: any, member
       await executeRaw(`UPDATE ${quoteIdentifier("tcping_stats")} SET ${quoteIdentifier("healthStatus")} = ?, ${quoteIdentifier("healthPending")} = ? WHERE ${quoteIdentifier("ruleId")} = ?`, ["unknown", boolValue(true), Number(existing.id)]);
       await afterDatabaseCommit(() => clearRuleLatencyQueryCaches());
     }
+    if (usesForwardGroupRuleSyncPending(group, payload)) await markForwardGroupRulesSyncPending([Number(existing.id)]);
     if (member.memberType === "tunnel") {
       const tunnel = await getTunnelById(Number(tunnelId || 0));
       tunnelExitPortReservation?.release();
@@ -3414,6 +3459,7 @@ async function ensureMemberRuleForTemplate(group: any, templateRule: any, member
   }
 
   const ruleId = await createForwardRule(payload);
+  if (usesForwardGroupRuleSyncPending(group, payload)) await markForwardGroupRulesSyncPending([ruleId]);
   if (member.memberType === "tunnel") {
     const tunnel = await getTunnelById(Number(tunnelId || 0));
     tunnelExitPortReservation?.release();
@@ -3810,6 +3856,11 @@ async function syncForwardGroupRulesUnlocked(groupId: number, options: SyncForwa
   }
   const members = sortedMembers(group) as any[];
   const groupMode = groupModeOf(group);
+  // Only callers that asked to preserve runtime skip re-dispatching unchanged
+  // failover children; the local SNI-forced preservation below does not.
+  if (groupMode === "failover" && options.preserveRuntime) {
+    options = { ...options, preservePendingRuntime: true };
+  }
   const activeChainMembers = groupMode === "chain" ? members.filter((member: any) => dbBool(member?.isEnabled)) : members;
 
   if (groupMode === "port") {
@@ -3819,9 +3870,14 @@ async function syncForwardGroupRulesUnlocked(groupId: number, options: SyncForwa
   }
 
   await repairForwardGroupTemplateHostsUnlocked(groupId);
-  const templates = await getForwardGroupTemplateRules(groupId);
-  const preserveRuntime = !!options.preserveRuntime || (groupMode === "failover" && templates.some((template: any) => normalizeSniValue(template.sni)));
+  const allTemplates = await getForwardGroupTemplateRules(groupId);
+  const preserveRuntime = !!options.preserveRuntime || (groupMode === "failover" && allTemplates.some((template: any) => normalizeSniValue(template.sni)));
   options = { ...options, preserveRuntime };
+  const scoped = groupMode === "failover" && Number(options.templateRuleId) > 0;
+  const templates = scoped
+    ? allTemplates.filter((rule: any) => Number(rule.id) === Number(options.templateRuleId))
+    : allTemplates;
+  if (scoped && templates.length === 0) return;
 
   if (isCollectionGroupMode(groupMode)) {
     const childRules = await getForwardGroupChildRules(groupId);
@@ -3871,13 +3927,16 @@ async function syncForwardGroupRulesUnlocked(groupId: number, options: SyncForwa
   }
 
   const runtimeDependenciesEnabled = await forwardGroupRuntimeDependenciesEnabled(group);
-  const hasEnabledTemplates = (templates as any[]).some((template) => dbBool(template?.isEnabled));
+  const hasEnabledTemplates = (allTemplates as any[]).some((template) => dbBool(template?.isEnabled));
   const activeChainEntryMembers = groupMode === "chain" ? await chainEntryMembers(group) : [];
   const groupEntryHostIds = groupMode === "chain" ? await getForwardGroupRuleEntryHostIds(groupId) : [];
   // A disabled dependency still has configured members. Clean obsolete hosts
   // before returning, while retaining current listeners for later re-enabling.
   const topologyChainEntryMembers = groupMode === "chain" ? await chainEntryMembers(group, true) : [];
   const resources = await loadForwardGroupSyncResources([...members, ...topologyChainEntryMembers]);
+  const scopedChildren = groupMode === "failover"
+    ? scoped ? await getForwardGroupChildRulesForTemplate(Number(options.templateRuleId)) : await getForwardGroupChildRules(groupId)
+    : null;
   if (runtimeDependenciesEnabled && hasEnabledTemplates && groupMode === "chain" && activeChainEntryMembers.length > 0) {
     const chainHostIds = new Set(activeChainMembers.map((member: any) => Number(member.hostId || 0)));
     for (const entryMember of activeChainEntryMembers) {
@@ -3916,7 +3975,7 @@ async function syncForwardGroupRulesUnlocked(groupId: number, options: SyncForwa
     const expectedTunnels = new Map(members.map((member) => [
       Number(member.id), member.memberType === "tunnel" ? Number(member.tunnelId || 0) : 0,
     ]));
-    const childRules = await getForwardGroupChildRules(groupId);
+    const childRules = scopedChildren ?? await getForwardGroupChildRules(groupId);
     const protectedRuleIds = await getProtectedForwardGroupRuleIds(groupId);
     for (const child of childRules as any[]) {
       if (protectedRuleIds.has(Number(child.id))) continue;
@@ -3928,6 +3987,15 @@ async function syncForwardGroupRulesUnlocked(groupId: number, options: SyncForwa
         || expectedTunnels.get(Number(child.forwardGroupMemberId)) !== Number(child.tunnelId || 0)) {
         await removeManagedRule(Number(child.id), options);
       }
+    }
+    if (scopedChildren) {
+      resources.childByMemberTemplate = new Map((scopedChildren as any[])
+        .filter((child) => !dbBool(child.pendingDelete)
+          && liveMemberIds.has(Number(child.forwardGroupMemberId))
+          && liveTemplateIds.has(Number(child.forwardGroupRuleId))
+          && expectedHosts.get(Number(child.forwardGroupMemberId)) === Number(child.hostId)
+          && expectedTunnels.get(Number(child.forwardGroupMemberId)) === Number(child.tunnelId || 0))
+        .map((child) => [`${Number(child.forwardGroupRuleId)}:${Number(child.forwardGroupMemberId)}`, child]));
     }
   }
 
@@ -4201,7 +4269,7 @@ export async function commitForwardGroupMemberChange(
 export async function withForwardGroupSyncTransaction<T>(
   groupId: number,
   work: () => Promise<T>,
-  options: SyncForwardGroupRulesOptions = {},
+  options: SyncForwardGroupRulesOptions | ((result: T) => SyncForwardGroupRulesOptions) = {},
 ): Promise<T> {
   return withForwardGroupsSyncTransaction([groupId], work, options);
 }
@@ -4259,9 +4327,13 @@ function recordForwardGroupAdjustments(before: AdjustmentSnapshot, after: Adjust
 export async function withForwardGroupsSyncTransaction<T>(
   groupIds: number[],
   work: () => Promise<T>,
-  options: SyncForwardGroupRulesOptions = {},
+  syncOptions: SyncForwardGroupRulesOptions | ((result: T) => SyncForwardGroupRulesOptions) = {},
   tunnelGroupIds: number[] = [],
 ): Promise<T> {
+  // Options may depend on the work result (e.g. a newly created template id).
+  // Then the adjustment baseline must be captured before the work just in
+  // case the derived options mark it an administrator adjustment (ADR-0010).
+  const mayAdjust = typeof syncOptions === "function" || !!syncOptions.administratorAdjustment;
   if (isDatabaseTransactionActive()) {
     throw new Error("Forward group sync transaction must start before a database transaction");
   }
@@ -4280,12 +4352,13 @@ export async function withForwardGroupsSyncTransaction<T>(
         throw new Error("入口组引用发生变化，请刷新后重试");
       }
       const startedAt = Date.now();
-      const before = options.administratorAdjustment ? await forwardGroupAdjustmentSnapshot(ids) : [];
+      const before = mayAdjust ? await forwardGroupAdjustmentSnapshot(ids) : [];
       let after: AdjustmentSnapshot = [];
       // Register before sync's delivery callbacks: a fast Agent must see the
       // committed adjustment evidence before its first new runtime report.
-      if (options.administratorAdjustment) await afterDatabaseCommit(() => recordForwardGroupAdjustments(before, after, startedAt));
+      if (mayAdjust) await afterDatabaseCommit(() => recordForwardGroupAdjustments(before, after, startedAt));
       const result = await work();
+      const options = typeof syncOptions === "function" ? syncOptions(result) : syncOptions;
       for (const id of ids) await syncForwardGroupRulesWithLockHeld(id, options);
       if (options.administratorAdjustment) after = await forwardGroupAdjustmentSnapshot(ids);
       return result;
@@ -4359,7 +4432,7 @@ const portEntryRetryLogs = new Map<number, number>();
 export async function syncForwardGroupTemplateRule(templateRuleId: number) {
   const template = await getForwardRuleById(templateRuleId);
   if (!template || !(template as any).forwardGroupId) return;
-  await syncForwardGroupRules(Number((template as any).forwardGroupId));
+  await syncForwardGroupRules(Number((template as any).forwardGroupId), { preserveRuntime: true, templateRuleId });
 }
 
 export function createForwardGroup(data: InsertForwardGroup, members: ForwardGroupMemberInput[]) {
@@ -5056,15 +5129,38 @@ async function evaluateSniMemberHealth(member: any, group: any, templates: any[]
   return { ...member, ...result, sniHealth: true, latencyMs, chinaHealthPending: observations.some(item => item.key === "china" && item.pending), agentLivenessSignature: liveness.signature };
 }
 
-async function evaluateMemberHealth(member: any, group: any) {
+type ForwardGroupRuleHealthSnapshot = {
+  children: any[];
+  enabledTemplateIds: Set<number>;
+  probes: Map<number, any>;
+};
+
+async function loadForwardGroupRuleHealthSnapshot(group: any, templates?: any[]): Promise<ForwardGroupRuleHealthSnapshot> {
+  const currentTemplates = templates ?? await getForwardGroupTemplateRules(Number(group.id));
+  const children = (await getForwardGroupChildRules(Number(group.id)) as any[])
+    .filter((rule) => !dbBool(rule.pendingDelete));
+  const enabledTemplateIds = new Set((currentTemplates as any[])
+    .filter((rule) => dbBool(rule.isEnabled) && !dbBool(rule.pendingDelete))
+    .map((rule) => Number(rule.id)));
+  const probeRuleIds = children.filter((rule) => enabledTemplateIds.has(Number(rule.forwardGroupRuleId))).map((rule) => Number(rule.id));
+  const probes = new Map((await queryLatestHistoryRows("tcping_stats", "ruleId", probeRuleIds, { orderByTime: true }))
+    .map((row) => [Number(row.ruleId), row]));
+  return { children, enabledTemplateIds, probes };
+}
+
+async function evaluateMemberHealth(member: any, group: any, snapshot?: ForwardGroupRuleHealthSnapshot) {
+  // Local ADR-0006/0008/0010: host failover groups select by entry health and
+  // never enter the upstream per-rule sync confirmation (pendingRuleSync) or
+  // business-target probe gates below.
   if (usesHostFailoverEntryHealth(group)) {
     const templates = await getForwardGroupTemplateRules(Number(group.id));
     return evaluateSniMemberHealth(member, group, templates);
   }
+  const ruleSnapshot = snapshot ?? await loadForwardGroupRuleHealthSnapshot(group);
   const db = await getDb();
   const now = nowDate();
   const agentLiveness = await resolveMemberAgentLiveness(member, now.getTime());
-  const childRules = await getForwardGroupChildRulesForMember(Number(member.id));
+  const childRules = ruleSnapshot.children.filter((rule) => Number(rule.forwardGroupMemberId) === Number(member.id) && !dbBool(rule.pendingDelete));
   let healthy = false;
   let chinaHealthPending = false;
   let latencyMs: number | null = null;
@@ -5074,6 +5170,7 @@ async function evaluateMemberHealth(member: any, group: any) {
   let agentFailureFinal = false;
   let allRuleHealthAgentFinal = false;
   let nextProbeExpiryAt: number | null = null;
+  let ruleFailure = false;
 
   if (agentLiveness.trafficExcluded) {
     message = "主机流量达到故障转移阈值，已暂停组调度";
@@ -5084,29 +5181,12 @@ async function evaluateMemberHealth(member: any, group: any) {
   } else if (childRules.length === 0) {
     message = "No forwarding rule is using this group yet";
   } else {
-    const templateRuleIds = Array.from(new Set((childRules as any[])
-      .map((rule: any) => Number(rule.forwardGroupRuleId || 0))
-      .filter((id: number) => Number.isInteger(id) && id > 0)));
-    const templateRows = templateRuleIds.length > 0
-      ? await db
-        .select({
-          id: forwardRules.id,
-          isEnabled: forwardRules.isEnabled,
-          pendingDelete: forwardRules.pendingDelete,
-        })
-        .from(forwardRules)
-        .where(inArray(forwardRules.id, templateRuleIds))
-      : [];
-    const enabledTemplateIds = new Set((templateRows as any[])
-      .filter((rule: any) => dbBool(rule.isEnabled) && !dbBool(rule.pendingDelete))
-      .map((rule: any) => Number(rule.id || 0))
-      .filter((id: number) => id > 0));
     const sniTemplates = groupModeOf(group) === "failover"
       ? await gateForwardRulesForRuntime((await getForwardGroupTemplateRules(Number(group.id))).filter((rule: any) => normalizeSniValue(rule.sni)))
       : [];
     const pausedSniIds = new Set(sniTemplates.filter(rule => !dbBool(rule.isEnabled) || dbBool(rule.pendingDelete)).map(rule => Number(rule.id)));
     const activeChildRules = (childRules as any[])
-      .filter((rule: any) => enabledTemplateIds.has(Number(rule.forwardGroupRuleId || 0)) && !pausedSniIds.has(Number(rule.forwardGroupRuleId)));
+      .filter((rule: any) => ruleSnapshot.enabledTemplateIds.has(Number(rule.forwardGroupRuleId || 0)) && !pausedSniIds.has(Number(rule.forwardGroupRuleId)));
     const requiredSniTemplates = sniTemplates.filter(rule => dbBool(rule.isEnabled) && !dbBool(rule.pendingDelete));
     const sniHost = requiredSniTemplates.length > 0 ? await getHostById(Number(member.hostId)) : null;
 
@@ -5126,21 +5206,47 @@ async function evaluateMemberHealth(member: any, group: any) {
       for (const rule of activeChildRules as any[]) {
         if (!dbBool(rule.isEnabled) || dbBool(rule.pendingDelete)) {
           healthy = false;
+          ruleFailure = true;
           message = "Member rule disabled";
           break;
         }
-        if (!dbBool(rule.isRunning) || (normalizeSniValue(rule.sni) && groupModeOf(group) === "failover" && !isFailoverSniRuleApplied(rule))) {
+        const latestStat = ruleSnapshot.probes.get(Number(rule.id));
+        const ruleSni = normalizeSniValue(rule.sni);
+        // SNI rules keep their full-configuration confirmation (ADR-0006).
+        const syncSince = ruleSni ? undefined : pendingRuleSync.get(Number(rule.id));
+        if (syncSince !== undefined) {
+          const probeIsNew = (toDate(latestStat?.recordedAt)?.getTime() ?? 0) >= syncSince;
+          const reportedFailure = !!rule.runtimeDiagnostic
+            || (probeIsNew && String(latestStat?.healthStatus) === "unhealthy");
+          if ((!dbBool(rule.isRunning) || !probeIsNew) && !reportedFailure) {
+            healthy = false;
+            allRuleHealthAgentFinal = false;
+            const expiresAt = syncSince + forwardGroupRuleProbeFreshMs;
+            if (now.getTime() < expiresAt) {
+              agentHealthPending = true;
+              nextProbeExpiryAt = nextProbeExpiryAt === null ? expiresAt : Math.min(nextProbeExpiryAt, expiresAt);
+              message = "Waiting for Agent rule sync and health result";
+              continue;
+            }
+            ruleFailure = true;
+            observedFailureSince = new Date(expiresAt);
+            message = "Agent rule sync confirmation expired";
+            break;
+          }
+          pendingRuleSync.delete(Number(rule.id));
+        }
+        if (!dbBool(rule.isRunning) || (ruleSni && groupModeOf(group) === "failover" && !isFailoverSniRuleApplied(rule))) {
           healthy = false;
-          message = normalizeSniValue(rule.sni) ? `等待入口应用 SNI 规则 ${rule.sni} 的最新配置` : "Member rule not running yet";
+          ruleFailure = true;
+          message = ruleSni ? `等待入口应用 SNI 规则 ${rule.sni} 的最新配置` : "Member rule not running yet";
           break;
         }
-        const latestStat = await latestTcping(Number(rule.id));
         if (!agentHealthSampleIsCurrent(agentLiveness, latestStat?.recordedAt)) {
           healthy = false;
           allRuleHealthAgentFinal = false;
           agentHealthPending = true;
           message = "Waiting for Agent health result after reconnect";
-          break;
+          continue;
         }
         const stat = freshForwardGroupRuleProbe(latestStat, now);
         if (!stat) {
@@ -5149,6 +5255,7 @@ async function evaluateMemberHealth(member: any, group: any) {
           const recordedAt = toDate(latestStat?.recordedAt);
           if (recordedAt) {
             agentFailureFinal = true;
+            ruleFailure = true;
             observedFailureSince = new Date(recordedAt.getTime() + forwardGroupRuleProbeFreshMs);
             message = "Agent health result expired";
           } else {
@@ -5156,15 +5263,17 @@ async function evaluateMemberHealth(member: any, group: any) {
             const expiresAt = waitingSince.getTime() + forwardGroupRuleProbeFreshMs;
             if (now.getTime() >= expiresAt) {
               agentFailureFinal = true;
+              ruleFailure = true;
               observedFailureSince = new Date(expiresAt);
               message = "Agent health result missing for 5 minutes";
             } else {
               agentHealthPending = true;
-              nextProbeExpiryAt = expiresAt;
+              nextProbeExpiryAt = nextProbeExpiryAt === null ? expiresAt : Math.min(nextProbeExpiryAt, expiresAt);
               message = "Waiting for Agent health result";
             }
           }
-          break;
+          if (ruleFailure) break;
+          continue;
         }
         const recordedAt = toDate(stat.recordedAt);
         if (recordedAt) {
@@ -5177,17 +5286,19 @@ async function evaluateMemberHealth(member: any, group: any) {
           allRuleHealthAgentFinal = false;
           agentHealthPending = true;
           message = "Waiting for Agent health decision";
-          break;
+          continue;
         }
         if (agentHealthStatus === "unhealthy") {
           healthy = false;
           agentFailureFinal = true;
+          ruleFailure = true;
           message = "Agent health check failed";
           break;
         }
         if (agentHealthStatus !== "healthy") allRuleHealthAgentFinal = false;
         if (agentHealthStatus !== "healthy" && dbBool(stat.isTimeout)) {
           healthy = false;
+          ruleFailure = true;
           message = "Latency probe timeout";
           break;
         }
@@ -5222,7 +5333,7 @@ async function evaluateMemberHealth(member: any, group: any) {
     }
   }
 
-  const healthPending = agentHealthPending || chinaHealthPending;
+  const healthPending = !ruleFailure && (agentHealthPending || chinaHealthPending);
   const prevFailure = toDate(member.failureSince);
   const prevHealthy = toDate(member.healthySince);
   let failureSince = healthy || healthPending ? null : (prevFailure || observedFailureSince || now);
@@ -6067,8 +6178,15 @@ async function runForwardGroupFailoverForGroups(
     }
 
     if (!options.skipRuleSync) await syncForwardGroupRules(Number(group.id), { preserveRuntime: true });
-    const evaluated = [];
-    for (const member of members) if (dbBool(member.isEnabled)) evaluated.push(await evaluateMemberHealth(member, group));
+    // Do not evaluate a half-published template or consume its pending marker
+    // using a snapshot taken before the edit. Release before any DDNS I/O.
+    // Host failover groups use their entry-health evaluator and read no probes.
+    const evaluated = await withForwardGroupSyncLocks([Number(group.id)], async () => {
+      const snapshot = usesHostFailoverEntryHealth(group) ? undefined : await loadForwardGroupRuleHealthSnapshot(group);
+      const results = [];
+      for (const member of members) if (dbBool(member.isEnabled)) results.push(await evaluateMemberHealth(member, group, snapshot));
+      return results;
+    });
 
     const healthWindowRecheckAt = nextForwardGroupHealthRecheckAt({
       members: evaluated,
@@ -6112,7 +6230,15 @@ async function runForwardGroupFailoverForGroups(
     const firstHealthy = healthyMembers[0];
     const manualTarget = healthyMembers.find(member => Number(member.id) === Number(group.manualTakeoverMemberId));
     const anyPending = evaluated.some((member) => member.healthPending);
-    if ((active?.healthPending && !manualTarget && String(group.lastDdnsValue || "").trim()) || (!active && !firstHealthy && anyPending)) {
+    const publishedAddress = String(group.lastDdnsValue || "").trim();
+    if ((active?.healthPending && !manualTarget && publishedAddress) || (!active && !firstHealthy && anyPending)) {
+      // A pending probe can delay selection, but an address retired by a
+      // topology or IP change must be reconciled immediately. A member
+      // retirement batch still keeps its address until switch (ADR-0010).
+      if (publishedAddress && await forwardGroupDdnsFallbackValue(group, recordType) !== publishedAddress) {
+        await preserveForwardGroupDdns(group, ddnsSettings, { ...options, forceSync: true }, "等待成员健康确认，旧解析地址已失效");
+        continue;
+      }
       await updateForwardGroupRuntimeIfChanged(db, group, {
         lastStatus: "unknown",
         lastMessage: `${active?.message || evaluated.find(member => member.healthPending)?.message || "等待入口健康检测结果"}；暂不变更现有 DDNS 解析`,

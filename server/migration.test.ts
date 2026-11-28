@@ -558,3 +558,55 @@ test("migration approval binds the selected data scope and SQLite transfer reque
   assert.equal(takeover?.dataScope, "full");
   assert.equal(takeover?.directSqliteRequested, true);
 });
+
+test("importing a pre-3.12 backup converts two-way plans without marking the import partial", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-legacy-traffic-import-"));
+  const databasePath = path.join(directory, "panel.db");
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    const moduleUrl = (file) => pathToFileURL(path.join(process.cwd(), file)).href;
+    const runtime = await import(moduleUrl("server/dbRuntime.ts"));
+    const schema = await import(moduleUrl("server/dbSchema.ts"));
+    const migration = await import(moduleUrl("server/migration.ts"));
+    const plan = (id, name, trafficMode) => ({ id, name, priceCents: 0, durationDays: 30, portCount: 1, trafficLimit: 0, trafficMode });
+    try {
+      await runtime.connectDatabase({ type: "sqlite", sqlite: { path: process.env.FORWARDX_TEST_DB } });
+      await schema.ensureDatabaseSchema();
+      const legacy = await migration.importMigrationSnapshot({
+        version: 1, exportedAt: Date.now(), appVersion: "3.11.0",
+        tables: { subscription_plans: [plan(1, "legacy-two-way", "both"), plan(2, "legacy-outbound", "outbound")] },
+      });
+      // Online migration aborts the Agent takeover on partial imports.
+      assert.equal(legacy.partial, false, JSON.stringify(legacy.warnings));
+      assert.deepEqual(legacy.warnings, []);
+      assert.match(legacy.notices?.[0] || "", /套餐 1 个/);
+      const current = await migration.importMigrationSnapshot({
+        version: 1, exportedAt: Date.now(), appVersion: "3.12.0",
+        tables: { subscription_plans: [plan(3, "current-two-way", "both")] },
+      });
+      assert.equal(current.partial, false);
+      assert.equal(current.notices, undefined);
+      const rows = await runtime.queryRaw('SELECT "name", "trafficMode" FROM "subscription_plans" ORDER BY "name"');
+      assert.deepEqual(Object.fromEntries(rows.map((row) => [row.name, row.trafficMode])), {
+        "current-two-way": "both",
+        "legacy-outbound": "outbound",
+        "legacy-two-way": "inbound_outbound",
+      });
+    } finally {
+      await runtime.closeDatabase();
+    }
+  `;
+  try {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
+      cwd: process.cwd(),
+      env: { ...process.env, DATABASE_TYPE: "sqlite", FORWARDX_TEST_DB: databasePath },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

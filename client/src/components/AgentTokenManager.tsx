@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -26,7 +27,9 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { trpc } from "@/lib/trpc";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
+import { useConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -46,6 +49,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "@/lib/localizedToast";
 import { isTokenHostOnline } from "@/lib/agentTokenStatus";
 import { REPO_RAW_BASE_URL } from "@shared/repo";
+import { wrapAgentInstallPipelines } from "@/lib/agentInstallCommand";
 
 type AgentTokenManagerProps = {
   createSignal?: number;
@@ -70,6 +74,7 @@ type InstallAddressOption = {
 };
 
 const AGENT_TOKEN_VIEW_MODE_STORAGE_KEY = "forwardx.agentTokens.viewMode";
+
 function usePageVisible() {
   const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState === "visible");
   useEffect(() => {
@@ -272,7 +277,9 @@ function AgentTokenCard({
   sortableClassName?: string;
 }) {
   const description = typeof tokenItem.description === "string" ? tokenItem.description.trim() : "";
-  const createdAtText = new Date(tokenItem.createdAt).toLocaleString(getFormatLocale());
+  const firstOnlineAtText = tokenItem.firstOnlineAt
+    ? new Date(tokenItem.firstOnlineAt).toLocaleString(getFormatLocale())
+    : translateText("尚未上线");
 
   return (
     <Card className={cn("action-card group/sortable border-border/40 bg-card/60 backdrop-blur-md", sortableClassName)}>
@@ -289,8 +296,8 @@ function AgentTokenCard({
                 </p>
                 <p
                   className="truncate text-xs text-muted-foreground"
-                  title={translateText("创建时间：{0}", [createdAtText])}
-                >{translateText("创建时间 · ")}{createdAtText}
+                  title={translateText("上线时间：{0}", [firstOnlineAtText])}
+                >{translateText("上线时间 · ")}{firstOnlineAtText}
                 </p>
               </div>
             </div>
@@ -430,14 +437,14 @@ export default function AgentTokenManager({
   const pageVisible = usePageVisible();
   const [showCreate, setShowCreate] = useState(false);
   const [showNewToken, setShowNewToken] = useState(false);
+  const [newToken, setNewToken] = useState("");
+  const [description, setDescription] = useState("");
   const [showScript, setShowScript] = useState(false);
   const [scriptToken, setScriptToken] = useState("");
   const [scriptPanelUrl, setScriptPanelUrl] = useState("");
   const [reuseInstall, setReuseInstall] = useState<{ command: string; hostName: string; online: boolean } | null>(null);
   const installTokenIds = useRef(new Map<string, number>());
   const [loadingScriptTokenId, setLoadingScriptTokenId] = useState<number | null>(null);
-  const [newToken, setNewToken] = useState("");
-  const [description, setDescription] = useState("");
   const [editingToken, setEditingToken] = useState<any>(null);
   const [editDescription, setEditDescription] = useState("");
   const [tokenToDelete, setTokenToDelete] = useState<any | null>(null);
@@ -446,10 +453,20 @@ export default function AgentTokenManager({
   const [installAddressMode, setInstallAddressMode] = useState<InstallAddressMode>("public");
   const lastCreateSignalRef = useRef(0);
   const viewMode = controlledViewMode ?? internalViewMode;
+  const confirm = useConfirmDialog();
+  const [discovery, setDiscovery] = useState<{ enabled: boolean; key: string } | null>(null);
 
+  const discoveryMutation = trpc.agentTokens.configureDiscovery.useMutation({
+    onSuccess: setDiscovery,
+    onError: (err) => toast.error(err.message || translateText("获取统一安装指令失败")),
+  });
   const openCreateDialog = () => {
+    setShowScript(false);
+    setScriptPanelUrl("");
     setDescription("");
     setShowCreate(true);
+    setDiscovery(null);
+    discoveryMutation.mutate({});
   };
 
   const handleViewModeChange = (nextViewMode: AgentTokenViewMode) => {
@@ -481,19 +498,15 @@ export default function AgentTokenManager({
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
   const isTextFiltered = normalizedSearchQuery.length > 0;
   const filteredTokenItems = useMemo(
-    () => isTextFiltered
-      ? tokenItems.filter((tokenItem: any) => tokenMatchesSearchQuery(tokenItem, normalizedSearchQuery))
-      : tokenItems,
+    () => isTextFiltered ? tokenItems.filter((item: any) => tokenMatchesSearchQuery(item, normalizedSearchQuery)) : tokenItems,
     [isTextFiltered, normalizedSearchQuery, tokenItems],
   );
-  const tokenOrder = useOptimisticSortableOrder({
-    items: filteredTokenItems,
-    getId: (tokenItem: any) => Number(tokenItem.id),
-  });
+  const tokenOrder = useOptimisticSortableOrder({ items: filteredTokenItems, getId: (item: any) => Number(item.id) });
   const displayedTokenItems = tokenOrder.items;
+  const hasVisibleItems = displayedTokenItems.length > 0;
   useEffect(() => {
     onFilterStatsChange?.({ filtered: filteredTokenItems.length, total: tokenItems.length });
-  }, [filteredTokenItems.length, onFilterStatsChange, tokenItems.length]);
+  }, [filteredTokenItems.length, tokenItems.length, onFilterStatsChange]);
 
   const { data: systemSettings } = trpc.system.getSettings.useQuery();
   const configuredPanelUrl = normalizeConfigUrl(systemSettings?.panelPublicUrl || "");
@@ -541,6 +554,7 @@ export default function AgentTokenManager({
   const githubAcceleratorActive = !!systemSettings?.githubAccelerator?.enabled && !!githubAcceleratorUrl;
   const agentPreferPanelInstall = !!systemSettings?.agentPreferPanelInstall;
 
+  // 本地保留：手动新建单台主机 Token，与自动发现通用指令并存。
   const createTokenMutation = trpc.agentTokens.create.useMutation({
     onSuccess: (data) => {
       utils.hosts.managementCounts.invalidate();
@@ -613,7 +627,6 @@ export default function AgentTokenManager({
       );
     },
   });
-
   const openScriptDialog = async (tokenId: number) => {
     try {
       setLoadingScriptTokenId(tokenId);
@@ -630,46 +643,7 @@ export default function AgentTokenManager({
   };
 
   const copyToClipboard = async (text: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard && window.isSecureContext) {
-      try {
-        await navigator.clipboard.writeText(text);
-        toast.success(translateText("已复制到剪贴板"));
-        return;
-      } catch (err) {
-        console.warn(translateText("[Clipboard] navigator.clipboard 失败，回退 execCommand:"), err);
-      }
-    }
-
-    let success = false;
-    const host =
-      (document.querySelector('[role="dialog"][data-state="open"]') as HTMLElement | null) ||
-      document.body;
-    const textarea = document.createElement("textarea");
-    try {
-      textarea.value = text;
-      textarea.setAttribute("readonly", "");
-      textarea.style.position = "fixed";
-      textarea.style.opacity = "0";
-      textarea.style.pointerEvents = "none";
-      textarea.style.left = "0";
-      textarea.style.top = "0";
-      textarea.style.width = "1px";
-      textarea.style.height = "1px";
-      host.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
-      textarea.setSelectionRange(0, text.length);
-      success = document.execCommand("copy");
-    } catch (err) {
-      console.error(translateText("[Clipboard] execCommand fallback 异常:"), err);
-      success = false;
-    } finally {
-      if (textarea.parentNode) {
-        textarea.parentNode.removeChild(textarea);
-      }
-    }
-
-    if (success) {
+    if (await copyTextToClipboard(text)) {
       toast.success(translateText("已复制到剪贴板"));
       return;
     }
@@ -678,7 +652,7 @@ export default function AgentTokenManager({
       window.prompt(translateText("复制失败，请手动选中并复制 (Ctrl+C / Cmd+C)："), text);
       toast.warning(translateText("未能自动写入剪贴板，已弹出手动复制窗口"));
     } catch {
-      toast.error(translateText("复制失败，请手动复制"));
+      toast.error(translateText("复制未成功。请检查浏览器权限；HTTP 访问建议使用 HTTPS，也可手动复制。"));
     }
   };
 
@@ -690,19 +664,25 @@ export default function AgentTokenManager({
       agentPreferPanelInstall ? "FORWARDX_AGENT_PANEL_FIRST=true" : "",
     ].filter(Boolean).join(" ");
     const bashPrefix = env ? `${env} bash` : "bash";
-    const withPipefail = (pipeline: string) => `bash -c ${shellQuote(`set -o pipefail; ${pipeline}`)}`;
     const curlScriptArgs = "--connect-timeout 15 --speed-limit 1024 --speed-time 60";
-    const panelCommand = withPipefail(`curl -fsSL ${curlScriptArgs} ${shellQuote(`${installPanelUrl}/api/agent/install.sh`)} | PANEL_URL=${shellQuote(installPanelUrl)} ${bashPrefix} -s -- ${args}`);
+    const panelCommand = `curl -fsSL ${curlScriptArgs} ${shellQuote(`${installPanelUrl}/api/agent/install.sh`)} | PANEL_URL=${shellQuote(installPanelUrl)} ${bashPrefix} -s -- ${args}`;
     const githubScriptUrl = githubAcceleratorActive
       ? `${githubAcceleratorUrl}/${REPO_RAW_BASE_URL}/scripts/install-agent.sh`
       : `${REPO_RAW_BASE_URL}/scripts/install-agent.sh`;
-    const githubCommand = withPipefail(`curl -fsSL ${curlScriptArgs} "${githubScriptUrl}" | PANEL_URL=${shellQuote(installPanelUrl)} ${bashPrefix} -s -- ${args}`);
-    if (agentPreferPanelInstall) {
-      return `${panelCommand} || ${githubCommand}`;
-    }
-    return `${githubCommand} || ${panelCommand}`;
+    const githubCommand = `curl -fsSL ${curlScriptArgs} "${githubScriptUrl}" | PANEL_URL=${shellQuote(installPanelUrl)} ${bashPrefix} -s -- ${args}`;
+    return wrapAgentInstallPipelines(agentPreferPanelInstall ? [panelCommand, githubCommand] : [githubCommand, panelCommand]);
   };
 
+  const getDiscoveryCommand = () => {
+    const target = normalizeConfigUrl(defaultCommandPanelUrl);
+    const pipeline = `curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 60 ${shellQuote(`${target}/api/agent/discovery.sh`)} | PANEL_URL=${shellQuote(target)} bash -s -- ${shellQuote(discovery?.key || "")}`;
+    return wrapAgentInstallPipelines([pipeline]);
+  };
+  const confirmDiscoveryRotation = () => confirm({
+    title: translateText("更换接入密钥"),
+    description: translateText("旧的统一安装指令将失效，已注册 Agent 及其专属恢复指令不受影响。"),
+    confirmText: translateText("确认更换"),
+  });
   const getInstallCommand = (token: string, targetPanelUrl = commandPanelUrl) => getAgentScriptCommand(`install ${token}`, targetPanelUrl);
   const copyInstallCommand = async (token: string) => {
     try {
@@ -734,7 +714,7 @@ export default function AgentTokenManager({
       {!dialogOnly && (
       <>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <p className="text-sm text-muted-foreground">{translateText("生成 Agent 安装命令；上线后自动绑定到面板。")}</p>
+        <p className="text-sm text-muted-foreground">{translateText("统一安装指令接入新机器；已注册 Agent 可查看恢复安装、卸载和升级命令。")}</p>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
           {!hideViewModeToggle && <div className="hidden items-center overflow-hidden rounded-md border border-border/40 sm:flex">
             <Button
@@ -767,27 +747,26 @@ export default function AgentTokenManager({
         <CardContent className="p-0">
           {isLoading ? (
             <div className="p-4">
-              <DataSectionLoading label={translateText("正在加载 Agent Token")} />
+              <DataSectionLoading label={translateText("正在加载 Agent")} />
             </div>
-          ) : displayedTokenItems.length > 0 ? (
+          ) : hasVisibleItems ? (
             <>
               {viewMode === "card" ? (
-                <SortableReorderContext sortable={tokenSortable} ids={displayedTokenItems.map((tokenItem: any) => Number(tokenItem.id))} strategy="rect">
+                <SortableReorderContext sortable={tokenSortable} ids={displayedTokenItems.map((item: any) => Number(item.id))} strategy="rect">
                   <div key="agent-token-card-view" className="standard-card-grid card-mode-transition gap-4 p-3">
-                    {displayedTokenItems.map((tokenItem: any) => (
-                      <SortableItem key={tokenItem.id} id={Number(tokenItem.id)} disabled={tokenSortable.disabled}>
+                    {displayedTokenItems.map((item: any) => (
+                      <SortableItem key={item.id} id={Number(item.id)} disabled={tokenSortable.disabled}>
                         {({ itemProps, handleProps, isDragging, isDropTarget }) => (
                           <div {...itemProps}>
                             <AgentTokenCard
-                              tokenItem={tokenItem}
+                              tokenItem={item}
                               loadingScriptTokenId={loadingScriptTokenId}
                               onOpenScript={openScriptDialog}
                               onEdit={openEditToken}
                               onReset={setTokenToReset}
                               onDelete={setTokenToDelete}
                               dragHandle={<SortableDragHandle dragHandleProps={handleProps} visible={isDragging} busy={tokenReorderPending} />}
-                              sortableClassName={cn(isDragging && "opacity-55 ring-1 ring-primary/35", isDropTarget && "ring-1 ring-primary/45")}
-                            />
+                              sortableClassName={cn(isDragging && "opacity-55 ring-1 ring-primary/35", isDropTarget && "ring-1 ring-primary/45")} />
                           </div>
                         )}
                       </SortableItem>
@@ -827,7 +806,7 @@ export default function AgentTokenManager({
                       <TableHead className="hidden sm:table-cell">{translateText("描述")}</TableHead>
                       <TableHead>{translateText("主机状态")}</TableHead>
                       <TableHead>{translateText("对应主机")}</TableHead>
-                      <TableHead className="hidden md:table-cell">{translateText("创建时间")}</TableHead>
+                      <TableHead className="hidden md:table-cell">{translateText("上线时间")}</TableHead>
                       <TableHead className="text-right">{translateText("操作")}</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -865,7 +844,7 @@ export default function AgentTokenManager({
                         </TableCell>
                         <TableCell className="hidden md:table-cell">
                           <span className="text-xs text-muted-foreground">
-                            {new Date(tokenItem.createdAt).toLocaleString(getFormatLocale())}
+                            {tokenItem.firstOnlineAt ? new Date(tokenItem.firstOnlineAt).toLocaleString(getFormatLocale()) : translateText("尚未上线")}
                           </span>
                         </TableCell>
                         <TableCell className="text-right">
@@ -894,9 +873,9 @@ export default function AgentTokenManager({
               <div className="h-16 w-16 rounded-2xl bg-muted/30 flex items-center justify-center mb-4">
                 <Key className="h-8 w-8 opacity-40" />
               </div>
-              <p className="text-lg font-medium">{isTextFiltered && tokenItems.length > 0 ? translateText("未找到匹配 Token") : translateText("暂无 Token")}</p>
+              <p className="text-lg font-medium">{isTextFiltered && tokenItems.length > 0 ? translateText("未找到匹配 Agent") : translateText("暂无 Agent")}</p>
               <p className="text-sm mt-1 text-muted-foreground/80">
-                {isTextFiltered && tokenItems.length > 0 ? translateText("调整筛选内容或清空搜索") : translateText("添加主机后会生成 Agent 安装命令")}
+                {isTextFiltered && tokenItems.length > 0 ? translateText("调整筛选内容或清空搜索") : translateText("复制统一安装指令，在机器上执行后会自动出现在列表")}
               </p>
               {showCreateButton && (
                 <Button
@@ -914,28 +893,65 @@ export default function AgentTokenManager({
       )}
 
       <Dialog open={showCreate} onOpenChange={setShowCreate}>
-        <DialogContent>
+        <DialogContent className="w-[calc(100vw-2rem)] max-w-[42rem] sm:w-[calc(100vw-2rem)]">
           <DialogHeader>
-            <DialogTitle>{translateText("添加主机")}</DialogTitle>
-            <DialogDescription>{translateText("先生成 Agent 安装 Token，再复制命令到目标主机执行。")}</DialogDescription>
+            <DialogTitle className="flex items-center gap-2"><Terminal className="h-5 w-5" />{translateText("安装命令")}</DialogTitle>
+            <DialogDescription>
+              {translateText("使用 root 执行命令。以下命令通用于所有机器，新机器安装上线后自动注册。")}
+              <span className="mt-1 block">{translateText("可在完整安装命令末尾追加 --mimic y 自动安装 Mimic，或 --mimic n 跳过；不传则询问。")}</span>
+            </DialogDescription>
           </DialogHeader>
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <Label>{translateText("描述（可选）")}</Label>
-              <Input
-                placeholder={translateText("例如: 香港节点 Agent")}
-                value={description}
-                onChange={(event) => setDescription(event.target.value)}
-              />
+          <div className="min-w-0 space-y-4">
+            <InstallAddressSelector options={installAddressOptions} selectedId={installAddressMode} onChange={setInstallAddressMode} />
+            {discoveryMutation.isPending && !discovery ? <DataSectionLoading label={translateText("正在获取安装指令")} /> : discovery?.enabled ? (
+              <CommandRow label={translateText("安装命令")} command={getDiscoveryCommand()}
+                onCopy={() => copyToClipboard(getDiscoveryCommand())} />
+            ) : discovery ? <p className="text-sm text-muted-foreground">{translateText("自动发现已关闭，开启后可复制安装指令。")}</p> : (
+              <Button variant="outline" onClick={() => discoveryMutation.mutate({})}>{translateText("重试")}</Button>
+            )}
+            <CommandRow label={translateText("卸载命令")} command={getUninstallCommand()} onCopy={() => copyToClipboard(getUninstallCommand())} />
+            <CommandRow label={translateText("升级命令")} command={getUpgradeCommand()} onCopy={() => copyToClipboard(getUpgradeCommand())} />
+            {panelUrlUsesLoopback && <Alert><AlertTriangle className="h-4 w-4" /><AlertTitle>{translateText("当前安装地址是本机回环地址")}</AlertTitle>
+              <AlertDescription>{translateText("请先设置面板公开地址，或通过实际 IP、域名访问面板后复制命令。")}</AlertDescription></Alert>}
+            <div className="rounded-md border border-border/50 p-3 text-xs text-muted-foreground">
+              <p>{translateText("自动发现设置")}</p>
+              <div className="mt-3 space-y-3">
+                <div className="flex items-center justify-between gap-3 sm:gap-6">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <Label className="min-w-0 leading-5">{translateText("允许新机器自动注册")}</Label>
+                    <Switch checked={!!discovery?.enabled} disabled={!discovery || discoveryMutation.isPending}
+                      aria-label={translateText("允许新机器自动注册")}
+                      onCheckedChange={(enabled) => discoveryMutation.mutate({ enabled })} />
+                  </div>
+                  <Button className="shrink-0" size="sm" variant="outline" disabled={!discovery || discoveryMutation.isPending} onClick={async () => {
+                    if (await confirmDiscoveryRotation()) discoveryMutation.mutate({ rotate: true });
+                  }}>{translateText("更换接入密钥")}</Button>
+                </div>
+                <p>{translateText("关闭或更换接入密钥不影响已注册 Agent。恢复已有机器请使用该 Agent 的专属安装命令。")}</p>
+              </div>
+            </div>
+            <div className="rounded-md border border-border/50 p-3 text-xs text-muted-foreground" data-testid="agent-token-manual-create">
+              <p>{translateText("先生成 Agent 安装 Token，再复制命令到目标主机执行。")}</p>
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
+                <div className="min-w-0 flex-1 space-y-2">
+                  <Label>{translateText("描述（可选）")}</Label>
+                  <Input
+                    placeholder={translateText("例如: 香港节点 Agent")}
+                    value={description}
+                    maxLength={200}
+                    onChange={(event) => setDescription(event.target.value)}
+                  />
+                </div>
+                <Button
+                  className="shrink-0"
+                  variant="outline"
+                  onClick={() => createTokenMutation.mutate({ description: description.trim() || undefined })}
+                  disabled={createTokenMutation.isPending}
+                >{translateText("生成安装命令")}</Button>
+              </div>
             </div>
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowCreate(false)}>{translateText("取消")}</Button>
-            <Button
-              onClick={() => createTokenMutation.mutate({ description: description || undefined })}
-              disabled={createTokenMutation.isPending}
-            >{translateText("生成安装命令")}</Button>
-          </DialogFooter>
+          <DialogFooter><Button onClick={() => setShowCreate(false)}>{translateText("关闭")}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
 
@@ -946,7 +962,7 @@ export default function AgentTokenManager({
               <CheckCircle2 className="h-5 w-5 text-chart-2" />{translateText("安装命令已生成")}</DialogTitle>
             <DialogDescription>{translateText("在目标主机执行命令；Agent 上线后会出现在主机列表。")}</DialogDescription>
           </DialogHeader>
-          <div className="space-y-4">
+          <div className="min-w-0 space-y-4">
             <InstallAddressSelector
               options={installAddressOptions}
               selectedId={installAddressMode}
@@ -1080,7 +1096,10 @@ export default function AgentTokenManager({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Terminal className="h-5 w-5" />{translateText("安装命令")}</DialogTitle>
-            <DialogDescription>{translateText("使用 root 执行命令。")}</DialogDescription>
+            <DialogDescription>
+              {translateText("使用 root 执行命令。")}
+              <span className="mt-1 block">{translateText("可在完整安装命令末尾追加 --mimic y 自动安装 Mimic，或 --mimic n 跳过；不传则询问。")}</span>
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
             {scriptPanelUrl ? (

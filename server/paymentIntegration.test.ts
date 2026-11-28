@@ -362,6 +362,68 @@ test("fast verified callbacks win races with both successful and failed create r
   assert.equal(await balance(),200);
 `));
 
+test("multi-period online purchases price the full order, snapshot validity and fulfill each payment once", () => scenario(String.raw`
+  const easy = {...base,enabled:true,maxPendingOrders:0,easypay:{...base.easypay,enabled:true,mode:"api",apiBase:"https://easy.example.test",pid:"pid-1",pkey:"secret"}};
+  await admin.updateConfig(easy);
+  await db.setSetting("storeEnabled", "true");
+  await runtime.insertAndGetId("hosts", {id:1,name:"period-host",ip:"127.0.0.1",userId:1,portRangeStart:20000,portRangeEnd:30000});
+  await runtime.insertAndGetId("subscription_plans", {id:1,name:"period-plan",priceCents:100,durationDays:30,stockLimit:1,portCount:2,trafficLimit:1000000});
+  await runtime.insertAndGetId("subscription_plan_hosts", {planId:1,hostId:1});
+  const discount = await db.createDiscountCode({code:"PERIOD",discountType:"amount",discountValue:100,maxUses:1});
+  let checkoutCount = 0;
+  globalThis.fetch = async (url, options) => {
+    if (url === "https://easy.example.test/mapi.php") {
+      const params = Object.fromEntries(options.body.entries());
+      assert.equal(params.money, checkoutCount++ === 0 ? "4.00" : "5.40", "server calculates total from the selected cycle, quantity and discount");
+      return new Response(JSON.stringify({code:1,payurl:"/pay/period"}));
+    }
+    return originalFetch(url, options);
+  };
+  const postEasy = async order => {
+    const params = {pid:"pid-1",out_trade_no:order.outTradeNo,trade_no:"EP-"+order.outTradeNo,type:"alipay",trade_status:"TRADE_SUCCESS",money:(order.amountCents/100).toFixed(2)};
+    const content = Object.keys(params).sort().map(key=>key+"="+params[key]).join("&")+"secret";
+    return originalFetch(origin+"/api/payment/webhook/easypay", {method:"POST",body:new URLSearchParams({...params,sign:crypto.createHash("md5").update(content).digest("hex"),sign_type:"MD5"})});
+  };
+  await assert.rejects(admin.createOrder({amount:1,paymentType:"alipay",planId:1,quantity:2}),/每次只能购买一份/);
+  const fixedPrice = JSON.stringify([{durationDays:90,kind:"fixed",priceCents:250}]);
+  await runtime.executeRaw("UPDATE subscription_plans SET cyclePrices = ? WHERE id = 1",[fixedPrice]);
+  const first = await admin.createOrder({amount:0.01,paymentType:"alipay",planId:1,quantity:2,billingCycleDays:90,discountCode:"PERIOD"});
+  assert.equal(first.amountCents,400);
+  assert.equal(first.planQuantity,2);
+  assert.equal(first.planDurationDays,180);
+  assert.equal(first.discountAmountCents,100);
+  assert.match(first.subject,/2/);
+  await runtime.executeRaw("UPDATE subscription_plans SET durationDays = 365 WHERE id = 1");
+  await assert.rejects(admin.createOrder({amount:1,paymentType:"alipay",planId:1,quantity:2}),/每次只能购买一份/);
+  await assert.rejects(admin.createOrder({amount:1,paymentType:"alipay",planId:1,billingCycleDays:90}),/所选付款周期不可购买/);
+  assert.equal((await postEasy(first)).status,200);
+  const completed = await db.getPaymentOrderByOutTradeNo(first.outTradeNo);
+  assert.equal(completed.status,"completed");
+  const initial = await db.getUserSubscriptionById(completed.subscriptionId);
+  assert.equal(new Date(initial.expiresAt)-new Date(initial.startedAt),180*86400000,"payment uses duration at checkout, not the edited plan");
+  assert.ok(new Date(initial.nextTrafficResetAt)<new Date(initial.expiresAt));
+  assert.equal((await postEasy(first)).status,200);
+  const discounted = JSON.stringify([{durationDays:90,kind:"percent",pricePercent:90}]);
+  await runtime.executeRaw("UPDATE subscription_plans SET durationDays = 30, cyclePrices = ? WHERE id = 1",[discounted]);
+  const renewal = await admin.createOrder({amount:999,paymentType:"alipay",planId:1,quantity:2,billingCycleDays:90,subscriptionId:initial.id});
+  assert.equal(renewal.amountCents,540);
+  assert.equal(renewal.planQuantity,2);
+  assert.equal(renewal.stockReserved,false);
+  assert.equal((await postEasy(renewal)).status,200);
+  const latest = await db.getUserSubscriptionById(initial.id);
+  assert.equal(new Date(latest.expiresAt)-new Date(initial.expiresAt),180*86400000);
+  assert.equal(latest.portRangeStart,initial.portRangeStart);
+  assert.equal((await postEasy(renewal)).status,200);
+  assert.equal(new Date((await db.getUserSubscriptionById(initial.id)).expiresAt).getTime(),new Date(latest.expiresAt).getTime());
+  assert.equal((await db.getDiscountCodeById(discount.id)).usedCount,1);
+  assert.equal((await runtime.queryRaw("SELECT stockUsed FROM subscription_plans WHERE id = 1"))[0].stockUsed,1);
+  assert.equal((await runtime.queryRaw("SELECT COUNT(*) AS n FROM user_subscriptions"))[0].n,1);
+  assert.equal((await runtime.queryRaw("SELECT trafficLimit FROM users WHERE id = 1"))[0].trafficLimit,1000000);
+  assert.equal(await balance(),0);
+  for (const quantity of [0,1.5,101]) await assert.rejects(admin.createOrder({amount:1,paymentType:"alipay",planId:1,quantity}));
+  await assert.rejects(admin.createOrder({amount:1,paymentType:"alipay",quantity:2}),/仅适用于套餐/);
+`));
+
 test("failed fulfillment retains confirmed payment and diagnostics until a safe retry completes", () => scenario(String.raw`
   await admin.updateConfig(config);
   await createLocal("ORPHAN-PLAN",{orderType:"plan",planId:null});
@@ -380,4 +442,38 @@ test("failed fulfillment retains confirmed payment and diagnostics until a safe 
   assert.equal((await db.getPaymentOrderByOutTradeNo("ORPHAN-PLAN")).failureReason,null);
   assert.equal((await postAli("ORPHAN-PLAN")).status,200);
   assert.equal(await balance(),100);
+`));
+
+test("payment channel fees are added to gateway charges and excluded from balance credit", () => scenario(String.raw`
+  const feeConfig = {
+    ...base,
+    enabled: true,
+    maxPendingOrders: 0,
+    routes: { ...base.routes, alipay: "easypay" },
+    easypay: { ...base.easypay, enabled: true, apiBase: "https://easy.example.test", pid: "fee-pid", pkey: "fee-secret" },
+    fees: { ...base.fees, alipay: { enabled: true, rateBps: 250, fixedCents: 10 } },
+  };
+  await admin.updateConfig(feeConfig);
+  const legacyClientConfig = { ...feeConfig };
+  delete legacyClientConfig.fees;
+  await admin.updateConfig(legacyClientConfig);
+  assert.deepEqual(await admin.feeQuote({ amountCents: 101, paymentType: "alipay" }), {
+    enabled: true, rateBps: 250, fixedCents: 10, baseAmountCents: 101, feeCents: 13, totalAmountCents: 114,
+  });
+  globalThis.fetch = async (_url, options) => {
+    const params = Object.fromEntries(options.body.entries());
+    assert.equal(params.money, "1.14");
+    return new Response(JSON.stringify({ code: 1, trade_no: "FEE-TRADE", payurl: "https://easy.example.test/pay" }));
+  };
+  const order = await admin.createOrder({ amount: 1.01, paymentType: "alipay" });
+  assert.equal(order.amountCents, 114);
+  assert.equal(order.baseAmountCents, 101);
+  assert.equal(order.feeAmountCents, 13);
+  const params = { pid: "fee-pid", out_trade_no: order.outTradeNo, trade_no: "FEE-TRADE", trade_status: "TRADE_SUCCESS", money: "1.14" };
+  const canonical = Object.keys(params).sort().map(key => key + "=" + params[key]).join("&") + "fee-secret";
+  params.sign = crypto.createHash("md5").update(canonical).digest("hex");
+  params.sign_type = "MD5";
+  assert.equal((await originalFetch(origin + "/api/payment/webhook/easypay", { method: "POST", body: new URLSearchParams(params) })).status, 200);
+  assert.equal((await db.getPaymentOrderByOutTradeNo(order.outTradeNo)).status, "completed");
+  assert.equal(await balance(), 101);
 `));

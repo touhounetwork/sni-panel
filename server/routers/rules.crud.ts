@@ -31,9 +31,12 @@ import {
   ensureTunnelListenerPortPolicy,
   reconcileTunnelRulePrimaryExitPorts,
   reserveTunnelExitPort,
+  tunnelRuleNeedsExitPort,
+  usesSharedGostTunnelListener,
   usesSharedTunnelPrimaryListener,
 } from "../repositories/tunnelRepository";
 import { withKeyedTaskLock, withTrafficBillingUserLock } from "../keyedTaskLock";
+import { isReverseTunnel } from "../../shared/tunnelDirection";
 import { mapWithConcurrency } from "../asyncPool";
 import { afterSniRuleWrite, withSniRuleWrite } from "../sniRuleWrite";
 import { reserveRuleCreateQuota, withRuleCreateQuotaLock, type RuleQuotaReservation } from "../ruleQuotaReservations";
@@ -262,8 +265,11 @@ async function reserveDirectTunnelSniRuntimePorts(options: {
     ...(options.ownerRuleIds || []),
     ...options.state.shareableRuleIds,
   ]);
-  const existingTunnelExitPort = Number(options.state.tunnelExitPort || 0)
-    || Number(options.currentTunnelExitPort || 0);
+  // Shared GOST endpoints: every unit (including SNI groups) points at the
+  // tunnel listener, so a stale per-unit exit port must not be preferred.
+  const existingTunnelExitPort = usesSharedGostTunnelListener(tunnel)
+    ? 0
+    : Number(options.state.tunnelExitPort || 0) || Number(options.currentTunnelExitPort || 0);
   const splitterPort = Number(options.state.splitterPort || 0) || Number(options.currentSplitterPort || 0);
   let sharedListenPort: number | null = null;
   let listenerRepair: Awaited<ReturnType<typeof ensureTunnelListenerPortPolicy>> | null = null;
@@ -271,6 +277,9 @@ async function reserveDirectTunnelSniRuntimePorts(options: {
     listenerRepair = await ensureTunnelListenerPortPolicy(tunnel, {
       hostId: Number(tunnel.exitHostId),
       syncSharedPrimaryRule: true,
+      // The SNI splitter lives on the exit host but its rules sit on the entry,
+      // so a repaired listener would not see it as occupied.
+      reservedPorts: splitterPort > 0 ? [splitterPort] : [],
     });
     if (!listenerRepair) throw new Error("出口 Agent 已无可用隧道监听端口");
     sharedListenPort = await preferredSharedTunnelListenPort(tunnel, 0, options.enabled !== false);
@@ -599,16 +608,18 @@ function normalizeRuleTargetIp(input: string, _options: { tunnelId?: number | nu
 }
 
 /**
- * Managed GOST/Nginx tunnels share the tunnel listener with the first active
- * runtime unit. Additional runtime units need independent exit listeners.
- * An existing SNI group supplies its shared port before this helper is called,
+ * GOST rules all follow their tunnel endpoint. Nginx Stream retains the
+ * first-active-runtime-unit convention because it cannot carry arbitrary Relay
+ * targets; additional Nginx units need independent exit listeners. An
+ * existing SNI group supplies its shared port before this helper is called,
  * so this allocation only has to compare the candidate with earlier units.
  */
 async function preferredSharedTunnelListenPort(tunnel: any, ruleId = 0, enabled = true) {
   if (!usesSharedTunnelPrimaryListener(tunnel)) return null;
   const tunnelId = Number(tunnel?.id || 0);
   const listenPort = Number(tunnel?.listenPort || 0);
-  if (tunnelId <= 0 || listenPort <= 0 || !dbBool(enabled, true)) return null;
+  if (tunnelId <= 0 || listenPort <= 0 || (!usesSharedGostTunnelListener(tunnel) && !dbBool(enabled, true))) return null;
+  if (usesSharedGostTunnelListener(tunnel)) return listenPort;
   const rules = await db.getForwardRulesByTunnel(tunnelId);
   const activeIds = (rules as any[])
     .filter((candidate) => (
@@ -1224,20 +1235,24 @@ export async function toggleForwardRuleForActor(
           saveTemplate = () => db.updateForwardRule(ruleId, enableData);
         }
         const templateGroupId = Number((rule as any).forwardGroupId);
-        if (normalizeSniValue((rule as any).sni)) {
-          await db.withForwardGroupSyncTransaction(templateGroupId, saveTemplate, { preserveRuntime: true });
-        } else {
-          await saveTemplate();
-          await db.syncForwardGroupRules(templateGroupId);
-        }
-        await afterSniRuleWrite(() => db.runForwardGroupFailover(Number((rule as any).forwardGroupId)));
+        // Publish the template and its children together, reconciling only
+        // this template (failover groups scope the sync; other topologies
+        // still run a full group sync inside the same lock).
+        await db.withForwardGroupSyncTransaction(
+          templateGroupId,
+          saveTemplate,
+          { preserveRuntime: true, templateRuleId: ruleId },
+        );
         if (options.restartOnly) {
           const children = (await db.getForwardGroupChildRulesForTemplate(ruleId))
             .filter((child: any) => dbBool(child.isEnabled) && !dbBool(child.pendingDelete));
-          await db.markForwardRulesNotRunning(children.map((child: any) => Number(child.id)));
+          const childIds = children.map((child: any) => Number(child.id));
+          await db.markForwardGroupRulesSyncPending(childIds);
+          await db.markForwardRulesNotRunning(childIds);
           await refreshPendingTemplateChildren(children, "forward-rule-restarted");
         }
-        for (const entryHostId of await db.getForwardGroupRuleEntryHostIds(Number((rule as any).forwardGroupId))) {
+        await afterSniRuleWrite(() => db.runForwardGroupFailover(templateGroupId, { skipRuleSync: true }));
+        for (const entryHostId of await db.getForwardGroupRuleEntryHostIds(templateGroupId)) {
           await refreshRulePortWarningsForHost(entryHostId);
         }
         return { success: true, rule };
@@ -1479,6 +1494,7 @@ export async function createDirectForwardRuleForActor(
       if (Number(tunnel.entryHostId) !== hostId) throw new Error("所选隧道的入口 Agent 必须与规则所属主机一致");
       const exit = await db.getHostById(tunnel.exitHostId);
       if (normalizedSni) {
+        if (isReverseTunnel(tunnel)) throw new Error("反向隧道暂不支持 SNI 分流");
         directTunnelSniState = directTunnelSniState || await getDirectTunnelSniEntryPortState({
           tunnel,
           sourcePort,
@@ -1493,7 +1509,7 @@ export async function createDirectForwardRuleForActor(
         });
         tunnelExitPort = prepared.tunnelExitPort;
         sniSplitterPort = prepared.sniSplitterPort;
-      } else {
+      } else if (tunnelRuleNeedsExitPort(tunnel)) {
         // The primary managed GOST rule must point at the same listener that the
         // tunnel service binds. Legacy rows may contain a high/unrestricted port
         // after a NAT range was introduced; repair the tunnel first rather than
@@ -1508,9 +1524,8 @@ export async function createDirectForwardRuleForActor(
           throw new Error("出口 Agent 已无可用隧道监听端口");
         }
         const sharedListenPort = await preferredSharedTunnelListenPort(tunnel, 0, input.isEnabled !== false);
-        // Reuse the reservation acquired while repairing the listener when this
-        // new rule is the shared primary. Secondary rules must release it and
-        // allocate an independent exit port.
+        // GOST rules reuse the validated tunnel listener reservation. Nginx
+        // secondary rules release it and allocate independent listeners.
         if (listenerRepair?.reservation && Number(sharedListenPort || 0) === listenerRepair.port) {
           tunnelExitPortReservation = listenerRepair.reservation;
         } else {
@@ -1851,23 +1866,22 @@ async function createForwardRuleForContext(
       let id = 0;
       if (options.batch) {
         id = await createTemplateRule();
-      } else if (isForwardChain || isPortGroup || normalizedSni || (group.groupType === "host" && group.groupMode === "failover")) {
-        // Adding a template must not re-dispatch unchanged, healthy listeners
-        // belonging to the existing chain. Runtime-field changes still apply.
-        id = await db.withForwardGroupSyncTransaction(forwardGroupId, createTemplateRule, { preserveRuntime: true, administratorAdjustment: true });
       } else {
-        id = await createTemplateRule();
-        await db.syncForwardGroupRules(forwardGroupId);
+        // Publish the template and its children together without re-dispatching
+        // unchanged, healthy listeners. Failover groups only reconcile this
+        // template; chain/port topology keeps its existing full sync.
+        id = await db.withForwardGroupSyncTransaction(
+          forwardGroupId,
+          createTemplateRule,
+          (templateRuleId) => ({ preserveRuntime: true, administratorAdjustment: true, templateRuleId }),
+        );
       }
       if (sniProxyProtocol) {
         await syncSniPortProxyReceive({ entryHostIds, sourcePort, receive: sniProxyProtocol.proxyProtocolReceive, excludeRuleIds: [id] });
       }
       await quotaReservation?.release();
       quotaReservation = null;
-      if (!options.batch) await afterSniRuleWrite(() => db.runForwardGroupFailover(
-        forwardGroupId,
-        isForwardChain || isPortGroup || normalizedSni ? { skipRuleSync: true } : undefined,
-      ));
+      if (!options.batch) await afterSniRuleWrite(() => db.runForwardGroupFailover(forwardGroupId, { skipRuleSync: true }));
       if (!options.batch) for (const entryHostId of entryHostIds) await refreshRulePortWarningsForHost(entryHostId);
       // Templates do not yet have member listeners. Hold ordinary entry ports
       // until all candidates are checked, then release before the final sync.
@@ -2461,7 +2475,10 @@ export const crudRulesRouter = router({
 
           let tunnelExitPort: number | null = null;
           let sniSplitterPort: number | null = null;
-          if (nextTunnelId) {
+          if (nextTunnelId && nextSni && isReverseTunnel(selectedTunnelForRule)) {
+            throw new Error("反向隧道暂不支持 SNI 分流");
+          }
+          if (nextTunnelId && (nextSni || tunnelRuleNeedsExitPort(selectedTunnelForRule))) {
             const tunnel = selectedTunnelForRule;
             const exit = await db.getHostById(tunnel.exitHostId);
             const existingExitPort = Number((rule as any).tunnelExitPort || 0);
@@ -2775,11 +2792,13 @@ export const crudRulesRouter = router({
         const previousGroup = groupChanged ? await db.getForwardGroupById(groupId) : group;
         const hostFailoverChange = (group.groupType === "host" && group.groupMode === "failover")
           || (previousGroup?.groupType === "host" && previousGroup.groupMode === "failover");
-        if (!groupChanged && (isForwardChain || isPortGroup || nextSni || normalizeSniValue((rule as any).sni) || (group.groupType === "host" && group.groupMode === "failover"))) {
+        if (!groupChanged) {
+          // Single-template update: reconcile only this template (failover
+          // groups scope the sync; chain/port keep their full sync).
           await db.withForwardGroupSyncTransaction(
             activeGroupId,
             () => db.updateForwardRule(input.id, data),
-            { prioritizeTemplateRuleId: input.id, preserveRuntime: true, administratorAdjustment: true },
+            { prioritizeTemplateRuleId: input.id, templateRuleId: input.id, preserveRuntime: true, administratorAdjustment: true },
           );
         } else if (groupChanged && (nextSni || normalizeSniValue((rule as any).sni) || hostFailoverChange)) {
           await db.withForwardGroupsSyncTransaction([groupId, activeGroupId], async () => {
@@ -2791,15 +2810,15 @@ export const crudRulesRouter = router({
           if (groupChanged) await markTemplateChildrenPendingDelete(input.id, "forward-group-rule-route-changed");
           await db.updateForwardRule(input.id, data);
           if (groupChanged) {
-            await db.syncForwardGroupRules(groupId);
-            await afterSniRuleWrite(() => db.runForwardGroupFailover(groupId));
+            await db.syncForwardGroupRules(groupId, { preserveRuntime: true });
+            await afterSniRuleWrite(() => db.runForwardGroupFailover(groupId, { skipRuleSync: true }));
           }
-          await db.syncForwardGroupRules(activeGroupId);
+          await db.syncForwardGroupTemplateRule(input.id);
         }
         if (sniProxyProtocol) {
           await syncSniPortProxyReceive({ entryHostIds, sourcePort: nextSourcePort, receive: sniProxyProtocol.proxyProtocolReceive, excludeRuleIds: ownRuleIds });
         }
-        await afterSniRuleWrite(() => db.runForwardGroupFailover(activeGroupId));
+        await afterSniRuleWrite(() => db.runForwardGroupFailover(activeGroupId, { skipRuleSync: true }));
         await refreshUpdatedRulePortWarnings();
         return { success: true, reset: keyFieldChanged || groupChanged };
       }
@@ -2939,10 +2958,10 @@ export const crudRulesRouter = router({
           await db.clearForwardRuleTunnelExits(input.id);
         };
         if (nextSni || normalizeSniValue((rule as any).sni) || (group.groupType === "host" && group.groupMode === "failover")) {
-          await db.withForwardGroupSyncTransaction(groupId, saveConvertedRule, { preserveRuntime: true, administratorAdjustment: true });
+          await db.withForwardGroupSyncTransaction(groupId, saveConvertedRule, { preserveRuntime: true, administratorAdjustment: true, templateRuleId: input.id });
         } else {
           await saveConvertedRule();
-          await db.syncForwardGroupRules(groupId);
+          await db.syncForwardGroupTemplateRule(input.id);
         }
         if (sniProxyProtocol) {
           await syncSniPortProxyReceive({ entryHostIds, sourcePort, receive: sniProxyProtocol.proxyProtocolReceive, excludeRuleIds: ownRuleIds });
@@ -2955,7 +2974,7 @@ export const crudRulesRouter = router({
         } else if (Number((rule as any).hostId || 0) > 0) {
           pushAgentRefresh(Number((rule as any).hostId), "forward-rule-route-changed");
         }
-        await afterSniRuleWrite(() => db.runForwardGroupFailover(groupId));
+        await afterSniRuleWrite(() => db.runForwardGroupFailover(groupId, { skipRuleSync: true }));
         await refreshUpdatedRulePortWarnings();
         return { success: true, reset: true };
       }
@@ -3216,6 +3235,7 @@ export const crudRulesRouter = router({
           const sameTunnel = Number(nextTunnelId) === Number((rule as any).tunnelId || 0);
           const existingExitPort = Number((rule as any).tunnelExitPort || 0);
           if (nextDirectRuleSni && directTunnelSniState) {
+            if (isReverseTunnel(tunnel)) throw new Error("反向隧道暂不支持 SNI 分流");
             if (
               !nextRuleEnabled
               && sameTunnel
@@ -3237,6 +3257,11 @@ export const crudRulesRouter = router({
               (data as any).tunnelExitPort = prepared.tunnelExitPort;
               (data as any).sniSplitterPort = prepared.sniSplitterPort;
             }
+          } else if (!tunnelRuleNeedsExitPort(tunnel)) {
+            // ForwardX and reverse tunnels have no per-rule exit listener.
+            (data as any).sniSplitterPort = null;
+            (data as any).tunnelExitPort = null;
+            await db.clearForwardRuleTunnelExits(id);
           } else {
             (data as any).sniSplitterPort = null;
             // Disabling an existing rule is a state change, not a request to

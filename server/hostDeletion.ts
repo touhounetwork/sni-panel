@@ -4,6 +4,7 @@ import { appendPanelLog } from "./_core/panelLogger";
 import { deleteHost, getHostById } from "./repositories/hostRepository";
 import { repairForwardGroupRuleIntegrity } from "./forwardGroupRuleIntegrity";
 import { repairForwardGroupTemplateHostReferences } from "./repositories/forwardGroupRepository";
+import { repairTunnelRuleEntryHostsForHost } from "./repositories/tunnelRepository";
 import { pushAgentRefresh } from "./agentEvents";
 import { withGroupMemberMutation } from "./groupMemberMutation";
 
@@ -59,9 +60,11 @@ export async function getHostDeletionImpact(hostId: number, viewer?: Viewer) {
 export async function prepareHostDeletion(hostId: number, options: DeletionOptions = {}) {
   return withGroupMemberMutation(async () => {
     // The caller checks ownership again after waiting, before any historical repair.
+    // Do not re-save user's rules or rebuild healthy runtimes to fix stale metadata.
     await options.assertCanDelete?.();
     await repairForwardGroupRuleIntegrity(hostId);
     await repairForwardGroupTemplateHostReferences({ hostId });
+    await repairTunnelRuleEntryHostsForHost(hostId);
     await options.assertCanDelete?.();
     const impact = await getHostDeletionImpact(hostId, options.viewer);
     if (impact.online && impact.pendingCleanupCount > 0) {

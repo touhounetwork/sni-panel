@@ -37,7 +37,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-var Version = "3.11.0"
+var Version = "3.12.0"
 var agentProcessStartedAt = time.Now()
 var agentBootID = readAgentBootID()
 var runtimeAgentToken atomic.Value
@@ -190,7 +190,7 @@ var fxpControlMu sync.Mutex
 var fxpWireGuardRefSequence uint64
 var fxpEndpointEventMu sync.Mutex
 var fxpEndpointEvents = map[string]fxpEndpointEvent{}
-var fxpEndpointLogPattern = regexp.MustCompile(`exit endpoint (unhealthy|recovered) index=[0-9]+ endpoint=([^[:space:]]+)(?: reason=(.*))?`)
+var fxpEndpointLogPattern = regexp.MustCompile(`exit endpoint (unhealthy|recovered|setup) index=[0-9]+ endpoint=([^[:space:]]+)(?: setupMs=([0-9]+))?(?: reason=(.*))?`)
 
 type fxpEndpointEvent struct {
 	TunnelID   int    `json:"tunnelId"`
@@ -220,8 +220,10 @@ func recordFXPEndpointLog(spec fxpSpec, message string) {
 			startedAt = now
 		}
 		eventMessage := ""
-		if len(match) > 3 {
-			eventMessage = compactLogOutput(match[3])
+		if status == "setup" && strings.TrimSpace(match[3]) != "" {
+			eventMessage = "setupMs=" + strings.TrimSpace(match[3])
+		} else if len(match) > 4 {
+			eventMessage = compactLogOutput(match[4])
 		}
 		fxpEndpointEvents[key] = fxpEndpointEvent{
 			TunnelID: spec.TunnelID, RuleID: spec.RuleID, Role: spec.Role, Endpoint: endpoint,
@@ -269,6 +271,10 @@ var runtimePanelURL atomic.Value
 var actionQueue = make(chan actionJob, actionQueueCapacity)
 var actionEpochMu sync.Mutex
 var latestActionIssuedAt = map[string]int64{}
+
+// latestActionConfigRevision is kept separately so existing tests and legacy
+// callers that reset latestActionIssuedAt remain source-compatible.
+var latestActionConfigRevision = map[string]int64{}
 var desiredRunningRuleMu sync.Mutex
 var desiredRunningRulesByPort = map[string]runningRule{}
 var desiredRunningRulesByRulePort = map[string]runningRule{}
@@ -315,10 +321,17 @@ var heartbeatUrgentWakeFromSSE atomic.Bool
 var heartbeatForceReconcileWake atomic.Bool
 var heartbeatMetricsWake atomic.Bool
 var lastMetricsHeartbeatAt atomic.Int64
+var presenceNetworkMetricsRequested atomic.Bool
 var agentEventStreamConnected atomic.Bool
 var agentVerboseLogs = isEnvTruthy(os.Getenv(agentVerboseEnv))
 var queuedActionMu sync.Mutex
 var queuedActionKeys = map[string]int64{}
+
+// queuedActionConfigRevision tracks the desired-state generation represented
+// by a queued action. IssuedAt remains for backwards compatibility with
+// legacy panel messages, but revision is the authoritative ordering signal
+// when both are available.
+var queuedActionConfigRevision = map[string]int64{}
 var protectedActionPortMu sync.Mutex
 var protectedActionPorts = map[string]int{}
 var compactAgentReports atomic.Bool
@@ -860,6 +873,7 @@ type heartbeatResp struct {
 	LookingGlassTests         []lookingGlassTask       `json:"lookingGlassTests"`
 	Iperf3Tasks               []iperf3Task             `json:"iperf3Tasks"`
 	LinkSpeedTasks            []linkSpeedTask          `json:"linkSpeedTasks"`
+	StreamUnlockTests         []streamUnlockTask       `json:"streamUnlockTests"`
 	IPSwitchTasks             []ipSwitchTask           `json:"ipSwitchTasks"`
 	PluginTasks               []pluginAgentTask        `json:"pluginTasks"`
 	AgentUpgrade              *agentUpgrade            `json:"agentUpgrade"`
@@ -2494,6 +2508,7 @@ type action struct {
 
 	PortAccessLimits []portAccessLimitSpec `json:"portAccessLimits,omitempty"`
 	IPAccessLimits   []ipAccessLimitSpec   `json:"ipAccessLimits,omitempty"`
+	ConnectionLimits []connectionLimitSpec `json:"connectionLimits,omitempty"`
 }
 
 type desiredState struct {
@@ -2549,17 +2564,18 @@ type failoverSpec struct {
 }
 
 type tunnelProbe struct {
-	TunnelID        int    `json:"tunnelId"`
-	TargetIP        string `json:"targetIp"`
-	TargetPort      int    `json:"targetPort"`
-	Protocol        string `json:"protocol"`
-	HopIndex        int    `json:"hopIndex"`
-	HopCount        int    `json:"hopCount"`
-	SeriesKey       string `json:"seriesKey"`
-	SeriesLabel     string `json:"seriesLabel"`
-	WireGuardPeerID string `json:"wireGuardPeerId,omitempty"`
-	ProbeKey        string `json:"probeKey,omitempty"`
-	TopologyKey     string `json:"topologyKey,omitempty"`
+	TunnelID        int               `json:"tunnelId"`
+	TargetIP        string            `json:"targetIp"`
+	TargetPort      int               `json:"targetPort"`
+	Protocol        string            `json:"protocol"`
+	HopIndex        int               `json:"hopIndex"`
+	HopCount        int               `json:"hopCount"`
+	SeriesKey       string            `json:"seriesKey"`
+	SeriesLabel     string            `json:"seriesLabel"`
+	WireGuardPeerID string            `json:"wireGuardPeerId,omitempty"`
+	ReverseGost     *reverseGostProbe `json:"reverseGost,omitempty"`
+	ProbeKey        string            `json:"probeKey,omitempty"`
+	TopologyKey     string            `json:"topologyKey,omitempty"`
 }
 
 type ruleLatencyProbe struct {
@@ -2638,6 +2654,7 @@ type agentDesiredStatePush struct {
 	PortRuleManifest          *[]portRuleEntry   `json:"portRuleManifest"`
 	RunningRules              []runningRule      `json:"runningRules,omitempty"`
 	RuleLatencyProbes         []ruleLatencyProbe `json:"ruleLatencyProbes,omitempty"`
+	GuardRules                []guardRule        `json:"guardRules,omitempty"`
 	StateSignatures           map[string]string  `json:"stateSignatures,omitempty"`
 }
 
@@ -2724,17 +2741,18 @@ func (e migratedPanelError) Error() string {
 }
 
 type selfTest struct {
-	TestID               int    `json:"testId"`
-	Kind                 string `json:"kind,omitempty"`
-	RuleID               int    `json:"ruleId"`
-	ForwardType          string `json:"forwardType"`
-	SourcePort           int    `json:"sourcePort"`
-	Protocol             string `json:"protocol"`
-	Method               string `json:"method"`
-	TargetIP             string `json:"targetIp"`
-	TargetPort           int    `json:"targetPort"`
-	TunnelID             int    `json:"tunnelId,omitempty"`
-	WireGuardPeerID      string `json:"wireGuardPeerId,omitempty"`
+	TestID               int               `json:"testId"`
+	Kind                 string            `json:"kind,omitempty"`
+	RuleID               int               `json:"ruleId"`
+	ForwardType          string            `json:"forwardType"`
+	SourcePort           int               `json:"sourcePort"`
+	Protocol             string            `json:"protocol"`
+	Method               string            `json:"method"`
+	TargetIP             string            `json:"targetIp"`
+	TargetPort           int               `json:"targetPort"`
+	TunnelID             int               `json:"tunnelId,omitempty"`
+	WireGuardPeerID      string            `json:"wireGuardPeerId,omitempty"`
+	ReverseGost          *reverseGostProbe `json:"reverseGost,omitempty"`
 	runtimeActionsWaited bool
 }
 
@@ -3721,7 +3739,7 @@ func logHeartbeatResponse(mode string, resp *heartbeatResp, duration time.Durati
 	anomalous = anomalous || resp.ReconciliationCoalesced
 	anomalous = anomalous || resp.AgentUpgrade != nil || resp.PanelMigration != nil
 	anomalous = anomalous || len(resp.Actions) > 0 || len(resp.SelfTests) > 0
-	anomalous = anomalous || len(resp.LookingGlassTests) > 0 || len(resp.Iperf3Tasks) > 0 || len(resp.LinkSpeedTasks) > 0 || len(resp.PluginTasks) > 0 || len(resp.IPSwitchTasks) > 0
+	anomalous = anomalous || len(resp.LookingGlassTests) > 0 || len(resp.Iperf3Tasks) > 0 || len(resp.LinkSpeedTasks) > 0 || len(resp.StreamUnlockTests) > 0 || len(resp.PluginTasks) > 0 || len(resp.IPSwitchTasks) > 0
 	interval := agentHeartbeatSummaryLogInterval
 	if anomalous {
 		interval = agentReportLogInterval
@@ -4141,6 +4159,9 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 	for _, task := range resp.LinkSpeedTasks {
 		go handleLinkSpeedTask(cfg, task)
 	}
+	for _, task := range resp.StreamUnlockTests {
+		go handleStreamUnlockTask(cfg, task)
+	}
 	for _, task := range resp.IPSwitchTasks {
 		go handleIPSwitchTask(cfg, task)
 	}
@@ -4365,7 +4386,8 @@ func heartbeatKeepalive(cfg Config) (heartbeatResult, error) {
 
 // heartbeatPresence only proves that the authenticated Agent is alive. It is
 // intentionally separate from heartbeatKeepalive: no local readiness probes,
-// metrics collection, plugin inventory or runtime plan is performed here.
+// system scans, plugin inventory or runtime plan is performed here. When a
+// viewer requests live rates, only cheap /proc network counters are included.
 func heartbeatPresence(cfg Config) (int, uint64, error) {
 	return heartbeatPresenceRequest(cfg, nil)
 }
@@ -4388,6 +4410,11 @@ func heartbeatPresenceRequest(cfg Config, expectedGeneration *uint64) (int, uint
 		"agentLastAppliedRevision":  appliedRevision,
 		"agentLastReceivedHash":     receivedHash,
 		"agentLastAppliedHash":      appliedHash,
+	}
+	if presenceNetworkMetricsRequested.Load() {
+		payload["networkSample"] = map[string]any{
+			"networkIn": netBytes(0), "networkOut": netBytes(1), "uptime": uptime(),
+		}
 	}
 	var resp heartbeatResp
 	// Use the short-lived presence client, but retain the shared clock recovery
@@ -4421,6 +4448,7 @@ func heartbeatPresenceRequest(cfg Config, expectedGeneration *uint64) (int, uint
 		return 0, requestGeneration, nil
 	}
 	agentPresenceSupported.Store(true)
+	presenceNetworkMetricsRequested.Store(resp.RefreshMetrics)
 	requestMetricsHeartbeat(resp.RefreshMetrics, time.Now())
 	if handlePanelMigrationDirective(cfg, resp.PanelMigration) {
 		return resp.NextPresenceInterval, requestGeneration, nil
@@ -5171,27 +5199,40 @@ func handleAgentDesiredStatePush(cfg Config, push agentDesiredStatePush) {
 	if agentSuperseded.Load() {
 		return
 	}
-	if push.DesiredState == nil && push.PortRuleManifest == nil && len(push.RunningRules) == 0 && len(push.RuleLatencyProbes) == 0 && len(push.StateSignatures) == 0 {
+	if push.DesiredState == nil && push.PortRuleManifest == nil && push.GuardRules == nil && len(push.RunningRules) == 0 && len(push.RuleLatencyProbes) == 0 && len(push.StateSignatures) == 0 {
 		return
 	}
+	// The port manifest carries its own revision; a stale desired snapshot in
+	// the same push must not drop it.
 	acceptPortRuleManifest(push.PortRuleManifestRevision, push.PortRuleManifestSignature, push.PortRuleManifest)
+	if push.DesiredState != nil && desiredStateRevisionIsStale(push.DesiredState) {
+		if shouldLogAgentReport("desired-state-push-stale-skip", agentReportLogInterval) {
+			logf("stale desired state push ignored before applying runtime snapshot revision=%d hash=%s", push.DesiredState.ConfigRevision, compactLogField(push.DesiredState.ConfigHash, 80))
+		}
+		wakeHeartbeat()
+		return
+	}
 	// 先应用 running rules，stale-remove 保护依赖这份数据。
-	if len(push.RunningRules) > 0 || len(push.RuleLatencyProbes) > 0 || len(push.StateSignatures) > 0 {
+	if push.GuardRules != nil || len(push.RunningRules) > 0 || len(push.RuleLatencyProbes) > 0 || len(push.StateSignatures) > 0 {
 		partial := heartbeatResp{
 			RunningRules:      push.RunningRules,
 			RuleLatencyProbes: push.RuleLatencyProbes,
+			GuardRules:        push.GuardRules,
 			StateSignatures:   push.StateSignatures,
 		}
 		state := applyHeartbeatState(partial)
 		rememberDesiredRunningRules(state.RunningRules)
 	}
-	if push.DesiredState == nil {
-		return
-	}
 	done := syncDesiredState(cfg, push.DesiredState)
+	// Guards belong to this desired snapshot as much as the backend actions.
+	// An upgrade loses their in-process listeners even when persisted backend
+	// services survive. Restore them on SSE delivery instead of waiting for a
+	// later full heartbeat. An omitted section from an older panel preserves it.
+	if push.GuardRules != nil {
+		syncProtocolGuardsAfterActions(cfg, push.GuardRules, done)
+	}
 	// desired state 里可能夹带 apply 动作，这些动作执行完才能准确上报端口 ready，
 	// 这里不阻塞等待，让 worker pool 自行处理；后续心跳会确认最终状态。
-	_ = done
 	// 通知下一次心跳重新采集本地状态（可能由于 worker 还未完成所以暂缓），
 	// 同时失效 readiness 缓存，让采集结果反映最新运行时状态。
 	requestLocalRuntimeStateUpload()
@@ -5254,6 +5295,23 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate
 				}
 			} else {
 				actionMessage.set("IP限制已同步 users=%d; different source IPs share entry-host quota; probation=5s bidirectionalBytes>=512", len(a.IPAccessLimits))
+			}
+			if a.ReportStatus != nil && *a.ReportStatus {
+				reportActionStatus(cfg, a, ok, actionMessage.get())
+			}
+			return ok
+		}
+		if a.ForwardType == "connection-limit-sync" {
+			err := syncConnectionLimits(a.ConnectionLimits, false)
+			ok = err == nil
+			rememberRuntimeActionResult(a, ok)
+			if err != nil {
+				actionMessage.set("%v", err)
+				if shouldLogAgentReport("connection-limit-sync", agentReportLogInterval) {
+					logf("%v", err)
+				}
+			} else {
+				actionMessage.set("连接数限制已同步 users=%d; TCP/UDP IPv4/IPv6 share entry-host user quota", len(a.ConnectionLimits))
 			}
 			if a.ReportStatus != nil && *a.ReportStatus {
 				reportActionStatus(cfg, a, ok, actionMessage.get())
@@ -6008,6 +6066,9 @@ func runtimeActionKey(a action) string {
 }
 
 func runtimeActionServicesHealthy(a action) bool {
+	if a.ForwardType == "connection-limit-sync" {
+		return syncConnectionLimits(a.ConnectionLimits, true) == nil
+	}
 	if a.ForwardType == "port-access-limit-sync" {
 		return portAccessLimitsReady(a)
 	}
@@ -6090,6 +6151,10 @@ func waitForManagedRuntimeSyncReady(a action, timeout time.Duration) bool {
 func managedRuntimeSyncReady(a action) bool {
 	snapshot := newRuntimeListenSnapshot()
 	for _, spec := range a.ManagedConfigs {
+		// A rollback can leave healthy old listeners; only adopt the desired content.
+		if !managedConfigMatchesDesired(spec) {
+			return false
+		}
 		service := sanitizeServiceName(spec.ServiceName)
 		if service == "" {
 			continue
@@ -6112,6 +6177,11 @@ func managedRuntimeSyncReady(a action) bool {
 			needles = []string{"nginx"}
 		}
 		for _, listen := range listens {
+			// GOST reverse registrations bind at the remote end of a chain.
+			// The runtime process must be active, but they have no local socket.
+			if listen.Protocol == "rtcp" || listen.Protocol == "rudp" {
+				continue
+			}
 			port := addrPort(listen.Addr)
 			if port <= 0 || !runtimeListenPortReady(snapshot, port, listen.Protocol, needles) {
 				return false
@@ -6538,6 +6608,11 @@ func actionCommandSignature(a action) string {
 			write("ip-access-limits:" + string(raw))
 		}
 	}
+	if len(a.ConnectionLimits) > 0 {
+		if raw, err := json.Marshal(a.ConnectionLimits); err == nil {
+			write("connection-limits:" + string(raw))
+		}
+	}
 	if a.ForceRuntimeSync {
 		write("force-runtime-sync")
 	}
@@ -6719,6 +6794,12 @@ func stopPreviousSharedRuntimeForHandoff(a action, previousRuntime *localActionR
 func cleanupStaleRuntimeBeforeApply(cfg Config, a action, actionMessage *actionMessage, previousRuntime *localActionRuntimeSnapshot) staleRuntimeCleanupResult {
 	if a.Op != "apply" || !validActionPort(a.SourcePort) {
 		return staleRuntimeCleanupResult{ok: true}
+	}
+	if runningFXPListenerCanPreserve(a) {
+		return staleRuntimeCleanupResult{ok: true}
+	}
+	if a.Fxp != nil && fxpMatchesRunning(a.Fxp, a.FXPEntryGroup) {
+		return staleRuntimeCleanupResult{preserveRunningFXP: true, ok: true}
 	}
 	if a.HandoffOnly && !stopPreviousSharedRuntimeForHandoff(a, previousRuntime, actionMessage) {
 		return staleRuntimeCleanupResult{}
@@ -9662,7 +9743,7 @@ func attachDesiredSharedFXPEntryGroups(actions []action) {
 
 	staged := map[string]fxpSpec{}
 	for key, group := range groups {
-		staged[key] = group.snapshot()
+		staged[key] = filterFXPApplyGroupForDesiredRules(group.snapshot())
 	}
 	for _, mutation := range mutations {
 		group := staged[mutation.key]
@@ -9768,7 +9849,7 @@ func normalizeFXPSpec(spec fxpSpec) fxpSpec {
 	spec.ControlSocketPath = strings.TrimSpace(spec.ControlSocketPath)
 	spec.ExitHost = strings.TrimSpace(spec.ExitHost)
 	switch strings.ToLower(strings.TrimSpace(spec.ExitStrategy)) {
-	case "fallback", "random", "ip_hash":
+	case "fallback", "random", "ip_hash", "latency":
 		spec.ExitStrategy = strings.ToLower(strings.TrimSpace(spec.ExitStrategy))
 	default:
 		spec.ExitStrategy = "round_robin"
@@ -10915,6 +10996,11 @@ func startFXPLocked(cfg Config, spec fxpSpec, desiredGroup *fxpSpec, actionMessa
 			group = mergeFXPApplyGroup(observed, group)
 		}
 		fxpMu.Unlock()
+		group = filterFXPApplyGroupForDesiredRules(group)
+		if !fxpEntryGroupContains(group, spec) {
+			actionMessage.set("fxp entry superseded by desired listener owner tunnel=%d rule=%d port=%d", spec.TunnelID, spec.RuleID, spec.ListenPort)
+			return false
+		}
 		return startFXPProcessLocked(cfg, group, actionMessage)
 	}
 	return startFXPProcessLocked(cfg, spec, actionMessage)
@@ -10985,7 +11071,7 @@ func startFXPProcessLockedWithPersistence(cfg Config, spec fxpSpec, actionMessag
 		if existing.additivePendingSpec != nil {
 			copy = *existing.additivePendingSpec
 			existingMatches = false
-			pendingRemoval = fxpServerSignature(copy) != signature && !fxpIsAdditiveUpdate(copy, originalSpec)
+			pendingRemoval = fxpServerSignature(copy) != signature && !fxpIsIncrementalUpdate(copy, originalSpec)
 		}
 		previousSame = &copy
 	}
@@ -11020,7 +11106,9 @@ func startFXPProcessLockedWithPersistence(cfg Config, spec fxpSpec, actionMessag
 	}
 	additiveRecovery := existingActive && isFXPEntryGroup(spec) && existing.signature == signature &&
 		fxpProcessUsesCurrentExecutable(existing) && fxpProcessUsesPanelCredentialDigest(existing, expectedCredentialDigest)
-	if existingActive && !pendingRemoval && (fxpIsAdditiveUpdate(existing.spec, originalSpec) || additiveRecovery) {
+	// Upstream 302 also hot-replaces an existing member; local 283 protection
+	// keeps an uncertain pending membership or explicit removal on the full path.
+	if existingActive && !pendingRemoval && (fxpIsIncrementalUpdate(existing.spec, originalSpec) || additiveRecovery) {
 		// An unavailable/old control API must fail this addition, not restart
 		// the process carrying established sibling connections.
 		return syncFXPAdditive(cfg, existing, originalSpec, persistenceEnabled, actionMessage)
@@ -14613,6 +14701,7 @@ func postHeartbeatAfterStart(client *http.Client, cfg Config, path string, paylo
 		if fields, ok := payload.(map[string]any); ok {
 			fields["portAccessLimitsSupported"] = true
 			fields["ipAccessLimitsSupported"] = true
+			fields["connectionLimitsSupported"] = true
 			fields["trafficShutdownSupported"] = trafficShutdownSupported()
 		}
 	}
@@ -16144,6 +16233,11 @@ func pruneAgentMemoryCaches() {
 	agentReportLogMu.Unlock()
 	actionEpochMu.Lock()
 	pruneIssuedAtMapLocked(latestActionIssuedAt, now, agentMemoryCacheRetention)
+	for key := range latestActionConfigRevision {
+		if _, exists := latestActionIssuedAt[key]; !exists {
+			delete(latestActionConfigRevision, key)
+		}
+	}
 	actionEpochMu.Unlock()
 	runtimeActionMu.Lock()
 	for key, state := range runtimeActionCache {

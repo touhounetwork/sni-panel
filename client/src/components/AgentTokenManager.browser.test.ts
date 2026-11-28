@@ -33,6 +33,7 @@ import {initializeLanguage, setLanguagePreference, t} from './client/src/i18n';
 setLanguagePreference(new URLSearchParams(location.search).get('lang') || 'en');
 await initializeLanguage();
 const {default: AgentTokenManager} = await import('./client/src/components/AgentTokenManager');
+const {ConfirmDialogProvider} = await import('./client/src/components/ui/confirm-dialog');
 const queryClient = new QueryClient({defaultOptions:{queries:{retry:false,refetchOnWindowFocus:false},mutations:{retry:false}}});
 const client = trpc.createClient({links:[httpBatchLink({url:'/api/trpc',transformer:superjson})]});
 const writes = [], fallbacks = [], prompts = [];
@@ -42,7 +43,7 @@ const execCommand = document.execCommand.bind(document);
 document.execCommand = (name,...args)=>name==='copy' ? (fallbacks.push(name),false) : execCommand(name,...args);
 window.prompt = (...args)=>{prompts.push(args);return null};
 window.qa = {t,writes,fallbacks,prompts,dismissToasts:()=>toast.dismiss()};
-createRoot(document.getElementById('root')).render(<trpc.Provider client={client} queryClient={queryClient}><QueryClientProvider client={queryClient}><main style={{padding:16,minWidth:0}}><AgentTokenManager/></main><Toaster visibleToasts={10}/></QueryClientProvider></trpc.Provider>);
+createRoot(document.getElementById('root')).render(<trpc.Provider client={client} queryClient={queryClient}><QueryClientProvider client={queryClient}><ConfirmDialogProvider><main style={{padding:16,minWidth:0}}><AgentTokenManager/></main></ConfirmDialogProvider><Toaster visibleToasts={10}/></QueryClientProvider></trpc.Provider>);
 `;
 
 type InstallReply = { token?: string; boundHost?: { id: number; name: string; isOnline: boolean } | null };
@@ -84,6 +85,9 @@ test("browser: real AgentTokenManager installation copies use fresh binding and 
           creates.push(input);
           return { id: createdTokenId, token: "new-dialog-token" };
         }),
+        // Opening the add-host dialog reads the discovery state; it is off by default locally.
+        configureDiscovery: fixture.procedure.input(z.object({ enabled: z.boolean().optional(), rotate: z.boolean().optional() }))
+          .mutation(() => ({ enabled: false, key: "0".repeat(64) })),
         getInstallToken: fixture.procedure.input(z.object({ id: z.number() }).strict()).query(async ({ input }) => {
           assert.ok(input.id === listedTokenId || input.id === createdTokenId, "the requested token belongs to this fixture");
           const response = structuredClone(reply);

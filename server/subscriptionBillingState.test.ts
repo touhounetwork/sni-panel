@@ -76,6 +76,12 @@ test("subscription quota, cancellation, reassignment, and cancelled-record dismi
       assert.equal(Number(subscriptionWithAddons.activeTrafficAddonBytes), 700);
       assert.equal(Number(subscriptionWithAddons.purchasedTrafficAddonBytes), 500);
       assert.equal(Number(subscriptionWithAddons.grantedTrafficAddonBytes), 200);
+      assert.equal(Number(subscriptionWithAddons.userTrafficUsed), 0);
+      await runtime.executeRaw('UPDATE "users" SET "trafficUsed" = ? WHERE "id" = ?', [123, 1]);
+      assert.equal(Number((await billing.listUserSubscriptions(1))[0].userTrafficUsed), 123, "subscription details use the user's billed traffic counter");
+      const usagePage = await billing.listUserSubscriptionsPage({ page: 1, pageSize: 12, visibility: "admin", userId: 1 });
+      assert.equal(Number(usagePage.items[0].userTrafficUsed), 123, "the paginated admin view includes fresh usage without an extra lookup");
+      await runtime.executeRaw('UPDATE "users" SET "trafficUsed" = 0 WHERE "id" = ?', [1]);
 
       await runtime.executeRaw(
         'CREATE TRIGGER "fail_subscription_entitlement_sync" BEFORE UPDATE OF "trafficLimit" ON "users" BEGIN SELECT RAISE(ABORT, \'forced entitlement sync failure\'); END',
@@ -97,6 +103,29 @@ test("subscription quota, cancellation, reassignment, and cancelled-record dismi
       assert.notEqual(Number(reassigned.subscriptionId), 11);
       [user] = await runtime.queryRaw('SELECT "trafficLimit" FROM "users" WHERE "id" = ?', [1]);
       assert.equal(Number(user.trafficLimit), 1000, "cancel and reassign must not double the quota");
+      const [defaultRenewalGrant] = await billing.listUserSubscriptions(1);
+      assert.equal(defaultRenewalGrant.allowSelfRenew, false, "manual grants default to no self-renewal");
+      await assert.rejects(
+        () => billing.applySubscriptionToUser(1, 1, "balance", null, undefined, null, Number(reassigned.subscriptionId)),
+        /管理员分配的套餐不能自行续费/,
+      );
+      await billing.setUserSubscriptionSelfRenewal(Number(reassigned.subscriptionId), true);
+      const [renewableGrant] = await billing.listUserSubscriptions(1);
+      assert.equal(renewableGrant.allowSelfRenew, true, "admin can enable self-renewal on an existing grant");
+      await runtime.executeRaw('UPDATE "subscription_plans" SET "priceCents" = ?, "isStoreVisible" = ? WHERE "id" = ?', [100, 0, 1]);
+      await runtime.executeRaw('UPDATE "users" SET "balanceCents" = ? WHERE "id" = ?', [1000, 1]);
+      await runtime.executeRaw('UPDATE "system_settings" SET "value" = ? WHERE "key" = ?', ["false", "storeEnabled"]);
+      const adminGrantRenewal = await billing.purchasePlanWithBalance(1, 1, null, Number(reassigned.subscriptionId));
+      assert.equal(Number(adminGrantRenewal.subscriptionId), Number(reassigned.subscriptionId), "renewal extends the same admin subscription");
+      const [renewalBalance] = await runtime.queryRaw('SELECT "balanceCents" FROM "users" WHERE "id" = ?', [1]);
+      assert.equal(Number(renewalBalance.balanceCents), 900, "renewal charges the current plan price even when hidden from the store");
+      await billing.setUserSubscriptionSelfRenewal(Number(reassigned.subscriptionId), false);
+      await assert.rejects(
+        () => billing.purchasePlanWithBalance(1, 1, null, Number(reassigned.subscriptionId)),
+        /套餐不能自行续费|不可购买/,
+      );
+      const [balanceAfterDisabledRenewal] = await runtime.queryRaw('SELECT "balanceCents" FROM "users" WHERE "id" = ?', [1]);
+      assert.equal(Number(balanceAfterDisabledRenewal.balanceCents), 900, "disabled renewal does not charge the user");
 
       const storeSubscription = await billing.applySubscriptionToUser(1, 1, "balance");
       const [storeBeforeRenewal] = await runtime.queryRaw(
@@ -255,6 +284,41 @@ test("subscription quota, cancellation, reassignment, and cancelled-record dismi
         [2000, 2, 1, "cancelled", "admin", snapshot, epoch(now), epoch(now + 1000000)],
       );
       assert.ok((await userBilling.ledger({ userId: 2 })).every((item) => Number(item.userId) === 1), "user cannot read another user's cancellation history");
+
+      const list = (status, page = 1) => adminPackages.subscriptionsPage({ status, page, pageSize: 1, userId: 1 });
+      assert.deepEqual((await list("expired")).items.map((sub) => Number(sub.id)), [900]);
+      assert.equal((await list("active")).items.some((sub) => Number(sub.id) === 900), false);
+      await assert.rejects(() => userPackages.deleteExpiredSubscription({ id: 900 }), (error) => error.code === "FORBIDDEN");
+      const renewalOrder = {
+        outTradeNo: "pending-expired-renewal", userId: 1, planId: 1, subscriptionId: 900,
+        amountCents: 100, subject: "Renewal", provider: "alipay", paymentType: "alipay", orderType: "plan", status: "pending",
+      };
+      await billing.createPaymentOrder(renewalOrder);
+      await assert.rejects(() => adminPackages.deleteExpiredSubscription({ id: 900 }), /续费订单/);
+      await billing.updatePaymentOrder("pending-expired-renewal", { status: "expired" });
+
+      // The expired subscription's previous port has since been allocated.
+      await runtime.executeRaw('UPDATE "user_subscriptions" SET "portRangeStart" = 10000, "portRangeEnd" = 10000, "expiresAt" = ? WHERE "id" = 900', [epoch(now - 1000)]);
+      await runtime.executeRaw(
+        'INSERT INTO "user_subscriptions" ("id", "userId", "planId", "status", "source", "planSnapshot", "portRangeStart", "portRangeEnd") VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [2001, 2, 1, "active", "admin", snapshot, 10000, 10000],
+      );
+      await adminPackages.extendSubscription({ id: 900, expiresAt: new Date(now + 86400000).toISOString() });
+      const revived = await billing.getUserSubscriptionById(900);
+      assert.equal(revived.status, "active");
+      assert.notEqual(Number(revived.portRangeStart), 10000);
+      assert.equal((await list("expired")).totalItems, 0);
+      assert.ok((await adminPackages.subscriptionsPage({ status: "active", userId: 1, page: 1, pageSize: 100 })).items.some((sub) => Number(sub.id) === 900));
+      await assert.rejects(() => adminPackages.deleteExpiredSubscription({ id: 900 }), /只能删除已过期/);
+      await adminPackages.extendSubscription({ id: 900, expiresAt: new Date(now - 1000).toISOString() });
+      await adminPackages.deleteExpiredSubscription({ id: 900 });
+      assert.equal((await list("expired")).totalItems, 0);
+      assert.equal((await userPackages.mySubscriptions()).some((sub) => Number(sub.id) === 900), false);
+      assert.equal((await billing.getUserSubscriptionById(900)).status, "expired");
+      assert.ok((await userBilling.ledger({ limit: 100, includeCancelledSubscriptions: false })).some((item) => item.id === "subscription-900"));
+      assert.ok((await billing.listBillingLedgerPage({ viewerUserId: 1, page: 1, pageSize: 100, includeCancelledSubscriptions: false })).items.some((item) => item.id === "subscription-900"));
+      await assert.rejects(() => adminPackages.extendSubscription({ id: 900, days: 1 }), /订阅已删除/);
+      await assert.rejects(() => billing.createPaymentOrder({ ...renewalOrder, outTradeNo: "archived-subscription" }), /订阅已删除/);
     } finally {
       await runtime.closeDatabase().catch(() => undefined);
     }

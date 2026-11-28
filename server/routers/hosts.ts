@@ -9,6 +9,7 @@ import { cancelHostCommand, countHostCommandBatches, getHostCommandBatch, listHo
 import { HOST_COMMAND_MAX_COMMAND_BYTES, HOST_COMMAND_MAX_TIMEOUT_SECONDS, HOST_COMMAND_MIN_TIMEOUT_SECONDS } from "../../shared/hostCommands";
 import { getGlobalInstallHookCommand, getHostInstallHook, INSTALL_HOOK_MAX_COMMAND_BYTES, INSTALL_HOOK_MODES, saveGlobalInstallHookCommand, saveHostInstallHook } from "../hostInstallHooks";
 import { hostNetworkSpeed, hostNetworkSampleAgeMs } from "../../shared/hostNetworkSpeed";
+import { hostNetworkLive } from "../hostNetworkLive";
 import { notificationSettings } from "../notificationSettings";
 import { appendPanelLog } from "../_core/panelLogger";
 import { markHostMetricsWatching, pushAgentRefresh, pushAgentUpgrade } from "../agentEvents";
@@ -43,6 +44,9 @@ import { normalizeHostProbeMethod, urlProbeOptionsSchema } from "../../shared/ur
 import { getAgentConnectionStats } from "../agentConnectionStats";
 import { resolveAgentAdvertisedPanelUrl } from "../agentPanelUrl";
 import { normalizeAgentPanelUrl } from "../../shared/agentPanelUrl";
+import { enqueueStreamUnlockAgentTask, getStreamUnlockAgentTaskStatus, latestStreamUnlockAgentTask } from "../streamUnlockAgentTasks";
+import { getDevStreamUnlockResult } from "../devStreamUnlock";
+import { hostRenewalCostSchema, type HostRenewalCost } from "../../shared/hostRenewalCost";
 
 const agentPanelUrlFields = {
   agentPanelUrlEnabled: z.boolean().optional(),
@@ -428,7 +432,7 @@ async function visibleHostQueryScope(user: { id: number; role: string }) {
   };
 }
 
-async function getVisibleHostsForUser(user: { id: number; role: string }, options: { scheduleGeoRefresh?: boolean } = {}) {
+async function getVisibleHostsForUser(user: { id: number; role: string }, options: { scheduleGeoRefresh?: boolean } = {}): Promise<any[]> {
   const shouldScheduleGeoRefresh = options.scheduleGeoRefresh !== false;
   const isAdmin = user.role === "admin";
   if (isAdmin) {
@@ -448,9 +452,17 @@ async function getVisibleHostsForUser(user: { id: number; role: string }, option
   return db.orderVisibleHostsForUser(visibleHosts, user.id);
 }
 
-function compactHostForList(host: any) {
-  const { agentToken, ...rest } = host || {};
-  return { ...rest, connectionStats: getAgentConnectionStats(Number(host?.id)) };
+function compactHostForList(host: any, includeRenewalCost = false) {
+  const { agentToken, renewalCostCents, renewalCurrency, ...rest } = host || {};
+  return {
+    ...rest,
+    ...(includeRenewalCost ? { renewalCostCents, renewalCurrency } : {}),
+    connectionStats: getAgentConnectionStats(Number(host?.id)),
+  };
+}
+
+function hostRenewalCostColumns(cost: HostRenewalCost | null) {
+  return { renewalCostCents: cost?.amountCents ?? null, renewalCurrency: cost?.currency ?? null };
 }
 
 function compactHostStatus(host: any) {
@@ -485,6 +497,7 @@ function compactHostMetricSummary(row: any, isOnline = true) {
     networkOut: row?.networkOut == null ? null : Math.max(0, Number(row.networkOut) || 0),
     networkSpeedOut: speed.out == null ? null : Math.round(speed.out),
     networkSampleAgeMs: hostNetworkSampleAgeMs(row),
+    networkRecordedAt: row?.networkRecordedAt || null,
     diskUsage: row?.diskUsage ?? null,
     diskUsed: row?.diskUsed ?? null,
     diskTotal: row?.diskTotal ?? null,
@@ -791,7 +804,7 @@ export const hostsRouter = router({
         scheduleOrphanedAgentHostCleanup();
       }
       const hosts = await getVisibleHostsForUser(ctx.user);
-      return hosts.map(compactHostForList);
+      return hosts.map(host => compactHostForList(host, ctx.user.role === "admin"));
     }),
     options: protectedProcedure.query(async ({ ctx }) => {
       const scope = await visibleHostQueryScope(ctx.user);
@@ -807,7 +820,7 @@ export const hostsRouter = router({
           error instanceof Error ? error.message : String(error),
         );
         const visible = await getVisibleHostsForUser(ctx.user, { scheduleGeoRefresh: false });
-        hosts = visible.map(compactHostForList);
+        hosts = visible.map(host => compactHostForList(host));
       }
       scheduleHostGeoRefresh(hosts);
       return hosts;
@@ -843,7 +856,7 @@ export const hostsRouter = router({
         }
         return {
           ...pageData,
-          items: items.map(compactHostForList),
+          items: items.map(host => compactHostForList(host, ctx.user.role === "admin")),
           versionCounts: undefined,
           outdatedItems,
           onlineOutdatedItems,
@@ -973,6 +986,22 @@ export const hostsRouter = router({
         latest: latestById.get(Number(service.id)) || null,
         health: health.get(Number(service.id)) || null,
       }));
+    }),
+    streamUnlock: router({
+      start: protectedProcedure
+        .input(z.object({ hostId: z.number().int().positive(), family: z.enum(["ipv4", "ipv6", "both"]).optional() }))
+        .mutation(async ({ input, ctx }) => {
+          await requireHostAccess(ctx, input.hostId);
+          return enqueueStreamUnlockAgentTask(input.hostId, { family: input.family || "both" });
+        }),
+      status: protectedProcedure
+        .input(z.object({ hostId: z.number().int().positive(), taskId: z.string().trim().min(1).max(128).optional() }))
+        .query(async ({ input, ctx }) => {
+          await requireHostAccess(ctx, input.hostId);
+          return input.taskId
+            ? getStreamUnlockAgentTaskStatus(input.hostId, input.taskId) || getDevStreamUnlockResult(input.hostId, input.taskId)
+            : latestStreamUnlockAgentTask(input.hostId) || getDevStreamUnlockResult(input.hostId);
+        }),
     }),
     // Mutation avoids retaining provider secrets in the browser's polling/query cache.
     probeServiceIpSwitchHook: adminProcedure
@@ -1127,6 +1156,7 @@ export const hostsRouter = router({
         portAllowlist: z.string().max(2000).nullable().optional(),
         purchasedAt: optionalDateInputSchema,
         stoppedAt: optionalDateInputSchema,
+        renewalCost: hostRenewalCostSchema.nullable().optional(),
         trafficLimit: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
         trafficMeasureMode: hostTrafficMeasureModeSchema.optional(),
         trafficFailoverEnabled: z.boolean().optional(),
@@ -1176,8 +1206,10 @@ export const hostsRouter = router({
           ? normalizeHostDdnsPayload(input)
           : { ddnsEnabled: false, ddnsDomain: null, ddnsRecordType: "A", ddnsIpVersion: "ipv4", ddnsAddressMode: "primary", ddnsRecordSetManaged: false };
         if ((ddnsConfig as any).ddnsEnabled) await assertHostDdnsServiceConfigured();
+        const { renewalCost, ...hostInput } = input;
         const id = await db.createHost({
-          ...input,
+          ...hostInput,
+          ...hostRenewalCostColumns(renewalCost ?? null),
           ...trafficConfig,
           ...ddnsConfig,
           ...normalizeHostAgentPanelUrl(input),
@@ -1229,6 +1261,7 @@ export const hostsRouter = router({
         portAllowlist: z.string().max(2000).nullable().optional(),
         purchasedAt: optionalDateInputSchema,
         stoppedAt: optionalDateInputSchema,
+        renewalCost: hostRenewalCostSchema.nullable().optional(),
         trafficLimit: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
         trafficMeasureMode: hostTrafficMeasureModeSchema.optional(),
         trafficFailoverEnabled: z.boolean().optional(),
@@ -1271,7 +1304,7 @@ export const hostsRouter = router({
         const nextPortAllowlist = input.portAllowlist !== undefined
           ? normalizePortAllowlist(input.portAllowlist)
           : String((host as any).portAllowlist || "");
-        const { id, ...data } = input;
+        const { id, renewalCost, ...data } = input;
         const hasAgentPanelUrlInput = input.agentPanelUrl !== undefined || input.agentPanelUrlEnabled !== undefined;
         const nextAgentPanelUrl = hasAgentPanelUrlInput ? normalizeHostAgentPanelUrl(input, host) : null;
         const agentPanelUrlChanged = !!nextAgentPanelUrl && (
@@ -1394,7 +1427,7 @@ export const hostsRouter = router({
             geoUpdatedAt: null,
           });
         }
-        await db.updateHost(id, data as any);
+        await db.updateHost(id, { ...data, ...(renewalCost !== undefined && hostRenewalCostColumns(renewalCost)) } as any);
         if (agentPanelUrlChanged) {
           appendPanelLog("info", `[AgentConnection] host=${id} customPanelUrl=${(data as any).agentPanelUrlEnabled ? "enabled" : "disabled"}; refresh requested`);
           pushAgentRefresh(id, "host-agent-panel-url-updated", { urgent: true });
@@ -1477,7 +1510,12 @@ export const hostsRouter = router({
           { ttlMs: 10_000, staleMs: 60_000 },
           () => db.getLatestHostMetrics(input.hostId, input.limit),
         );
-        return rows.map((row: any) => ({ ...row, networkSampleAgeMs: hostNetworkSampleAgeMs(row) }));
+        return rows.map((row: any, index: number) => {
+          // The two-row card query may use live counters. Historical charts
+          // must keep counters paired with their persisted collection times.
+          const metric = index === 0 && input.limit <= 2 ? hostNetworkLive.merge(row) : row;
+          return { ...metric, networkSampleAgeMs: hostNetworkSampleAgeMs(metric) };
+        });
       }),
     latestMetricsSummary: protectedProcedure
       .input(z.object({ hostIds: z.array(z.number()).max(500).optional() }).optional())

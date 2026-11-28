@@ -1907,8 +1907,9 @@ test("SNI updates, exit quotas, statistics resets and expiry preserve other doma
       assert.deepEqual(tunnelSplitter.fxp.sourceAllowIps, []);
       assert.ok(tunnelSplitter.commands.length > 0);
       assert.doesNotMatch(tunnelSplitter.commands.join("\\n"), /nft add rule|-[AI] INPUT/);
-      assert.ok(initial.runningRules.some((rule) => Number(rule.sourcePort) === tunnelExitPort && rule.forwardType === "gost-tunnel-exit"));
-      assert.ok(!initial.runningRules.some((rule) => Number(rule.sourcePort) === 21000 && rule.forwardType === "gost-tunnel-exit"));
+      // v2.3.303+: GOST tunnels terminate on one shared exit relay at the tunnel listen port; SNI groups ride it too.
+      assert.ok(initial.runningRules.some((rule) => Number(rule.sourcePort) === 21000 && rule.forwardType === "gost-tunnel-exit"));
+      assert.ok(!initial.runningRules.some((rule) => Number(rule.sourcePort) === tunnelExitPort && rule.forwardType === "gost-tunnel-exit"));
       const apiBefore = before.find((route) => route.sni === "api.example.com");
       assert.ok(apiBefore, "missing api route in the initial sni route table");
       assert.equal(apiBefore.targetIp, "203.0.113.20");

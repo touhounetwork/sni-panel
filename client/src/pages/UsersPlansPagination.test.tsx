@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as billingTime from "@shared/billingTime";
+import * as planPurchase from "@shared/planPurchase";
 import * as dndCore from "@dnd-kit/core";
 import * as dndSortable from "@dnd-kit/sortable";
 import { createPaginationHarness, findElements } from "@/test/paginationHarness";
@@ -44,12 +45,15 @@ function setup(surface: "users" | "plans", storage = new Map<string, string>()) 
     "@/lib/polling": { pollingInterval: () => false },
     "@/lib/localizedToast": { toast: { success() {}, error() {} } },
     "@shared/billingTime": billingTime,
+    "@shared/planPurchase": planPurchase,
     "@dnd-kit/core": { ...dndCore, useSensor: () => ({}), useSensors: () => [] },
     "@dnd-kit/sortable": dndSortable,
+    "@/components/ui/confirm-dialog": { useConfirmDialog: () => async () => true },
   };
   const harness = createPaginationHarness(storage, mocks);
   const sortingModule = harness.load("client/src/components/SortableDragHandle.tsx");
   mocks["@/components/SortableDragHandle"] = sortingModule;
+  mocks["@/components/PlanBillingCycleSelect"] = harness.load("client/src/components/PlanBillingCycleSelect.tsx");
   const Page = harness.load(`client/src/pages/${surface === "users" ? "Users" : "Plans"}.tsx`).default;
   const paginationModule = harness.load("client/src/components/PersistentPagination.tsx");
   let tree: any;

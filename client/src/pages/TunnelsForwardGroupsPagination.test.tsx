@@ -5,6 +5,7 @@ import * as forwardGroup from "@shared/forwardGroup";
 import * as exitStrategy from "@shared/exitStrategy";
 import * as trafficMultiplier from "@shared/trafficMultiplier";
 import * as tunnelRelay from "@shared/tunnelRelay";
+import * as tunnelDirection from "@shared/tunnelDirection";
 import * as linkAvailability from "@/lib/linkAvailability";
 import * as tunnelDisplay from "@/lib/tunnelDisplay";
 import * as polling from "@/lib/polling";
@@ -62,6 +63,7 @@ function setup(kind: "tunnels" | "groups", storage = new Map<string, string>()) 
     "@shared/exitStrategy": exitStrategy,
     "@shared/trafficMultiplier": trafficMultiplier,
     "@shared/tunnelRelay": tunnelRelay,
+    "@shared/tunnelDirection": tunnelDirection,
     "@/lib/linkAvailability": linkAvailability,
     "@/lib/tunnelDisplay": tunnelDisplay,
     "@/lib/polling": polling,

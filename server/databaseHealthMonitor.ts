@@ -36,6 +36,8 @@ export async function probeDatabase(config: DatabaseConfig, options: { timeoutMs
     return;
   }
   // Reuse the SQLite handle and its transaction-safe connection lock.
+  // A plain SELECT already passes the migration write fence (only writes are
+  // paused), so the probe stays available while a panel migration is running.
   if (getSqlite()) await queryRaw("SELECT 1");
 }
 

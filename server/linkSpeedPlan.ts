@@ -18,6 +18,7 @@ import {
 } from "./forwardXTransport";
 import { requireTunnelProtocolEnabled } from "./forwardProtocolSettings";
 import { hostTrafficExcluded } from "../shared/hostTrafficPolicy";
+import { isReverseTunnel } from "../shared/tunnelDirection";
 
 export type SpeedComponent = {
   kind: "receiver" | "proxy" | "gost" | "fxp";
@@ -97,13 +98,21 @@ export async function buildLinkSpeedPlan(
   const add = (id: number, component: SpeedComponent) => {
     plan.hosts.set(id, [...(plan.hosts.get(id) || []), component]);
   };
-  const routeNode = async (id: number, transport: string) => ({
-    hostId: id,
-    name: String((await host(id)).name || `#${id}`),
-    transport,
-  });
+  const routeNode = async (id: number, transport: string) => {
+    const row = await host(id);
+    return {
+      hostId: id,
+      name: String(row.name || `#${id}`),
+      transport,
+      agentVersion: String(row.agentVersion || "").trim() || undefined,
+      osInfo: String(row.osInfo || "").trim().slice(0, 160) || undefined,
+    };
+  };
   try {
     if (!enabled(resource.isEnabled)) throw new Error("请先启用链路");
+    if (type === "tunnel" && isReverseTunnel(resource) && resource.mode === "tls") {
+      throw new Error("GOST TLS 反向隧道支持链路自测，吞吐量测速暂未适配");
+    }
     limit(resource.rateLimitMbps);
     const segments: Array<{
       hostId: number;
@@ -245,6 +254,11 @@ export async function buildLinkSpeedPlan(
             );
           const v3 = version === "v3" ? forwardXV3SpecOptions(tunnel) : {};
           if (!v3) throw new Error("ForwardX V3 传输参数不完整");
+          // Direct FXP UDP sends remote traffic from its listening socket.
+          // A loopback-bound socket cannot reach another host. Keep the
+          // public test entry local through a separate UDP proxy instead.
+          const udpEntryProxy = protocol === "udp" && version !== "v2" && localOnly;
+          const runtimeEntryPort = udpEntryProxy ? await allocate(entryId, tunnel) : entryPort;
           const ruleId = crypto.randomInt(1_000_000_000, 2_000_000_000);
           for (let i = 0; i < hops.length; i++) {
             const isLast = i === hops.length - 1;
@@ -254,7 +268,8 @@ export async function buildLinkSpeedPlan(
               ...v3,
               tunnelId: Number(tunnel.id),
               ruleId,
-              listenPort: ports[i],
+              listenPort: i === 0 ? runtimeEntryPort : ports[i],
+              udpListenPort: i === 0 ? runtimeEntryPort : ports[i],
               protocol,
               key: token,
               targetIp:
@@ -275,23 +290,33 @@ export async function buildLinkSpeedPlan(
             };
             if (i === 0)
               Object.assign(spec, {
-                listenHost: localOnly ? "127.0.0.1" : "",
+                listenHost: localOnly && !udpEntryProxy ? "127.0.0.1" : "",
                 exitHost: addresses[1],
                 exitPort: ports[1],
+                udpExitPort: ports[1],
                 exitPeerId: String(hops[1].hostId),
               });
             else if (!isLast)
               Object.assign(spec, {
                 relayExitHost: addresses[i + 1],
                 relayExitPort: ports[i + 1],
+                udpRelayExitPort: ports[i + 1],
                 relayPeerId: String(hops[i + 1].hostId),
                 relayKey: token,
               });
             add(Number(hops[i].hostId), {
               kind: "fxp",
-              port: ports[i],
-              listenHost: i === 0 && localOnly ? "127.0.0.1" : "",
+              port: i === 0 ? runtimeEntryPort : ports[i],
+              listenHost: i === 0 && localOnly && !udpEntryProxy ? "127.0.0.1" : "",
               config: spec,
+            });
+          }
+          if (udpEntryProxy) {
+            add(entryId, {
+              kind: "proxy",
+              port: entryPort,
+              listenHost: "127.0.0.1",
+              target: speedEndpoint("127.0.0.1", runtimeEntryPort),
             });
           }
         } else if (transport === "nginx_stream") {

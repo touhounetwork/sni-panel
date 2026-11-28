@@ -5,6 +5,59 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+test("ForwardX rules do not reserve or retain per-rule tunnel exit ports", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-forwardx-exit-port-"));
+  const databasePath = path.join(directory, "forwardx-exit-port.db");
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+
+    const moduleUrl = (file) => pathToFileURL(path.join(process.cwd(), file)).href;
+    const runtime = await import(moduleUrl("server/dbRuntime.ts"));
+    const schema = await import(moduleUrl("server/dbSchema.ts"));
+    const tunnelRepo = await import(moduleUrl("server/repositories/tunnelRepository.ts"));
+    const q = (name) => '"' + name + '"';
+    const insert = async (table, columns, values) => {
+      await runtime.executeRaw(
+        "INSERT INTO " + q(table) + " (" + columns.map(q).join(", ") + ") VALUES (" + values.map(() => "?").join(", ") + ")",
+        values,
+      );
+    };
+
+    try {
+      await runtime.connectDatabase({ type: "sqlite", sqlite: { path: process.env.FORWARDX_TEST_DB } });
+      await schema.ensureDatabaseSchema();
+      await insert("hosts", ["id", "name", "ip", "hostType", "userId", "portRangeStart", "portRangeEnd", "isOnline"],
+        [1, "forwardx-exit", "198.51.100.20", "slave", 1, 22000, 22999, 1]);
+      await insert("tunnels", ["id", "name", "entryHostId", "exitHostId", "mode", "listenPort", "userId", "isEnabled"],
+        [10, "forwardx", 1, 1, "forwardx", 22600, 1, 1]);
+      await insert("forward_rules", ["id", "hostId", "name", "forwardType", "protocol", "tunnelId", "tunnelExitPort", "sourcePort", "targetIp", "targetPort", "userId", "isEnabled", "pendingDelete", "isForwardGroupTemplate"],
+        [20, 1, "legacy-forwardx-rule", "gost", "tcp", 10, 22601, 25000, "203.0.113.20", 443, 1, 1, 0, 0]);
+
+      assert.equal(await tunnelRepo.isPortUsedOnHost(1, 22601, undefined, "both"), false,
+        "a ForwardX tunnelExitPort must not block a real exit listener");
+      assert.equal(await tunnelRepo.findAvailableTunnelExitPort(1, 22601, 22601), 22601,
+        "the exit allocator must ignore a legacy ForwardX tunnelExitPort");
+      const rule = (await runtime.queryRaw('SELECT * FROM "forward_rules" WHERE "id" = ?', [20]))[0];
+      const tunnel = (await runtime.queryRaw('SELECT * FROM "tunnels" WHERE "id" = ?', [10]))[0];
+      await tunnelRepo.reconcileForwardRuleTunnelExits(rule, tunnel);
+      const repaired = (await runtime.queryRaw('SELECT "tunnelExitPort" FROM "forward_rules" WHERE "id" = ?', [20]))[0];
+      assert.equal(repaired.tunnelExitPort, null, "ForwardX reconciliation must clear the legacy field");
+    } finally {
+      await runtime.closeDatabase();
+    }
+  `;
+  const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    cwd: process.cwd(),
+    env: { ...process.env, DATABASE_TYPE: "sqlite", FORWARDX_TEST_DB: databasePath },
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  fs.rmSync(directory, { recursive: true, force: true });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
 /**
  * A tunnel exit rule may outlive a host policy change (or a previous buggy
  * allocation).  Reconciliation must not blindly retain the old port: the
@@ -255,7 +308,7 @@ test("nginx stream uses the tunnel listener only for its primary rule", () => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
-test("regular GOST tunnels use the shared listener only for their primary rule", () => {
+test("regular GOST tunnels share the tunnel listener for every rule", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-gost-tunnel-port-"));
   const databasePath = path.join(directory, "gost-tunnel-port.db");
   const script = String.raw`
@@ -317,8 +370,8 @@ test("regular GOST tunnels use the shared listener only for their primary rule",
       assert.equal(rows.length, 2);
       assert.equal(Number(rows[0].tunnelExitPort), 22600,
         "the primary GOST rule must reuse tunnel.listenPort");
-      assert.equal(Number(rows[1].tunnelExitPort), 22601,
-        "a secondary GOST rule must use a separate port inside the NAT range");
+      assert.equal(Number(rows[1].tunnelExitPort), 22600,
+        "since v2.3.303 every GOST rule rides the shared exit relay on tunnel.listenPort");
     } finally {
       await runtime.closeDatabase();
     }
@@ -558,8 +611,9 @@ test("allocation probe treats every occupied host port as unavailable", () => {
 
       assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(1, 20001, undefined, "tcp"), true);
       assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(2, 22600, undefined, "both"), true);
-      assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(2, 22601, undefined, "tcp"), true);
-      assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(2, 22602, undefined, "tcp"), true);
+      // Legacy per-rule and per-exit-node ports on a shared GOST (tls) tunnel no longer listen; only tunnel.listenPort does.
+      assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(2, 22601, undefined, "tcp"), false);
+      assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(2, 22602, undefined, "tcp"), false);
       assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(2, 22603, undefined, "both"), true);
       assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(2, 22604, undefined, "udp"), true);
       assert.equal(await tunnelRepo.isHostPortUnavailableForAllocation(2, 22605, undefined, "udp"), true);
@@ -832,9 +886,11 @@ test("tunnel exit-host updates repair active GOST rule ports without touching di
         assert.ok(port >= 22600 && port <= 22699, "active rule " + id + " escaped the new NAT range: " + port);
         assert.notEqual(port, 56645);
       }
-      assert.equal(byId.get(22), 56646, "disabled rule should retain its old preference");
+      // Shared GOST tunnels point every non-template rule, enabled or not, at the shared exit relay.
+      assert.equal(byId.get(22), Number(tunnel.listenPort), "disabled rule follows the shared listener");
       assert.equal(byId.get(23), 56647, "template rule should retain its old preference");
-      assert.notEqual(byId.get(20), byId.get(21), "active rules must not share an exit port");
+      assert.equal(byId.get(20), Number(tunnel.listenPort), "active rules share the exit relay");
+      assert.equal(byId.get(21), Number(tunnel.listenPort), "active rules share the exit relay");
     } finally {
       await runtime.closeDatabase();
     }

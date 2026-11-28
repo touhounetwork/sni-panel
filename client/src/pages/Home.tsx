@@ -76,6 +76,12 @@ function quotaSourceLabel(kind: TrafficQuotaSourceKind) {
   return translateText("套餐额度");
 }
 
+function formatQuotaBytes(bytes: number | string | null | undefined): string {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return "0 GB";
+  return `${parseFloat((num / (1024 ** 3)).toFixed(2))} GB`;
+}
+
 function money(cents?: number | null, currency = "CNY") {
   return new Intl.NumberFormat(getFormatLocale(), { style: "currency", currency }).format((Number(cents) || 0) / 100);
 }
@@ -282,10 +288,12 @@ function TrafficPieSection({
   title,
   data,
   loading,
+  wide = false,
 }: {
   title: string;
   data: Array<{ id: number; name: string; value: number }>;
   loading: boolean;
+  wide?: boolean;
 }) {
   const [hasAnimated, setHasAnimated] = useState(false);
   const chartData = useMemo<TrafficPieDatum[]>(() => {
@@ -326,8 +334,10 @@ function TrafficPieSection({
           <div className="flex h-44 flex-col items-center justify-center gap-2 rounded-xl bg-muted/20 text-sm text-muted-foreground">
             <BarChart3 className="h-5 w-5 text-muted-foreground/50" />{translateText("暂无流量数据")}</div>
         ) : (
-          <div className="grid gap-3 sm:grid-cols-[170px_minmax(0,1fr)] lg:grid-cols-1 2xl:grid-cols-[170px_minmax(0,1fr)]">
-            <div className="h-44 min-w-0">
+          <div className={cn("grid gap-3", wide
+            ? "sm:grid-cols-[220px_minmax(0,1fr)] sm:items-center sm:gap-x-6 xl:grid-cols-[260px_minmax(0,1fr)]"
+            : "sm:grid-cols-[170px_minmax(0,1fr)] lg:grid-cols-1 2xl:grid-cols-[170px_minmax(0,1fr)]")}>
+            <div className={cn("h-44 min-w-0", wide && "sm:h-56")}>
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart margin={{ top: 4, right: 4, bottom: 4, left: 4 }}>
                   <Pie
@@ -363,7 +373,7 @@ function TrafficPieSection({
                 </PieChart>
               </ResponsiveContainer>
             </div>
-            <div className="max-h-44 min-w-0 overflow-y-auto text-xs">
+            <div className={cn("max-h-44 min-w-0 overflow-y-auto text-xs", wide && "sm:max-h-56")}>
               {chartData.map((item, index) => (
                 <div
                   key={item.id}
@@ -386,7 +396,9 @@ function TrafficPieSection({
                 </div>
               ))}
             </div>
-            <div className="flex flex-wrap gap-x-3 gap-y-2 sm:col-span-2 lg:col-span-1 2xl:col-span-2">
+            <div className={cn("flex flex-wrap gap-x-3 gap-y-2", wide
+              ? "sm:col-span-2"
+              : "sm:col-span-2 lg:col-span-1 2xl:col-span-2")}>
               {chartData.map((item) => (
                 <div key={item.id} className="flex max-w-full items-center gap-1.5 text-[11px] text-muted-foreground">
                   <span className="h-2.5 w-3.5 shrink-0 rounded-sm" style={{ backgroundColor: item.color }} />
@@ -402,18 +414,48 @@ function TrafficPieSection({
 
 type TrafficSectionData = Array<{ id: number; name: string; value: number }>;
 
+function hasTrafficData(data: TrafficSectionData) {
+  return data.some((item) => Number(item.value) > 0);
+}
+
 export function DashboardTrafficOverview({ tunnelData, portData, groupData, loading }: {
   tunnelData: TrafficSectionData;
   portData: TrafficSectionData;
   groupData: TrafficSectionData;
   loading: boolean;
 }) {
+  const sections = [
+    { key: "tunnel", title: translateText("隧道流量"), data: tunnelData },
+    { key: "port", title: translateText("端口转发流量"), data: portData },
+    { key: "group", title: translateText("转发组流量"), data: groupData },
+  ];
+  const visibleSections = loading ? sections : sections.filter((section) => hasTrafficData(section.data));
+  const emptySections = loading ? [] : sections.filter((section) => !hasTrafficData(section.data));
+  const columns = visibleSections.length >= 3 ? "lg:grid-cols-3 lg:divide-x lg:divide-y-0" : visibleSections.length === 2 ? "lg:grid-cols-2 lg:divide-x lg:divide-y-0" : "lg:grid-cols-1";
+
   return (
     <Card className="border-border/40">
-      <div className="grid min-w-0 divide-y divide-border/50 lg:grid-cols-3 lg:divide-x lg:divide-y-0">
-        <TrafficPieSection title={translateText("隧道流量")} data={tunnelData} loading={loading} />
-        <TrafficPieSection title={translateText("端口转发流量")} data={portData} loading={loading} />
-        <TrafficPieSection title={translateText("转发组流量")} data={groupData} loading={loading} />
+      {!loading && emptySections.length > 0 && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border/50 px-4 py-3 text-xs sm:px-5">
+          <span className="shrink-0 font-medium text-muted-foreground">{translateText("暂无数据")}</span>
+          {emptySections.map((section) => (
+            <span key={section.key} className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md bg-muted/35 px-2 py-1 text-muted-foreground">
+              <span className="truncate">{section.title}</span>
+              <span className="shrink-0 text-muted-foreground/70">{translateText("暂无")}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className={`grid min-w-0 divide-y divide-border/50 ${columns}`}>
+        {visibleSections.map((section) => (
+          <TrafficPieSection
+            key={section.key}
+            title={section.title}
+            data={section.data}
+            loading={loading}
+            wide={visibleSections.length === 1 && !loading}
+          />
+        ))}
       </div>
     </Card>
   );
@@ -574,8 +616,8 @@ function DashboardContent() {
   const quotaExpiryText = quota.hasQuota ? formatDate(accountExpiresAt) : "---";
   const quotaProgressText = quota.hasQuota
     ? trafficLimit > 0
-      ? `${formatBytes(trafficUsed)} / ${formatBytes(trafficLimit)} (${trafficPercent}%)`
-      : translateText("{0} / 不限", [formatBytes(trafficUsed)])
+      ? `${formatQuotaBytes(trafficUsed)} / ${formatQuotaBytes(trafficLimit)} (${trafficPercent}%)`
+      : translateText("{0} / 不限", [formatQuotaBytes(trafficUsed)])
     : "---";
   const quotaProgressValue = quota.hasQuota && trafficLimit > 0 ? trafficPercent : 0;
   const trafficBillingBytesText = trafficBillingEnabled ? formatBytes(trafficBillingBytes) : translateText("未开启");
@@ -794,7 +836,7 @@ function DashboardContent() {
                   <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
                     {quota.sources.map((source) => (
                       <span key={source.kind} className="whitespace-nowrap">
-                        {quotaSourceLabel(source.kind)} {source.unlimited ? translateText("不限") : formatBytes(source.bytes)}
+                        {quotaSourceLabel(source.kind)} {source.unlimited ? translateText("不限") : formatQuotaBytes(source.bytes)}
                       </span>
                     ))}
                   </div>

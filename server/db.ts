@@ -405,6 +405,7 @@ async function initializeDatabaseWithBudget() {
       return { configured: true, ready: true, hasAdmin: true } as const;
     }
     await runInitializationStep("schema", () => ensureDatabaseSchema());
+    await runInitializationStep("migrate-plan-traffic-mode", () => import("./planTrafficModeMigration").then(m => m.migratePlanTrafficModesOnce()));
     await runInitializationStep("clear-legacy-traffic-padding", () => clearLegacyTrafficPaddingOnce().then((count) => {
       if (count > 0) console.log(`[Database] Cleared legacy traffic padding settings count=${count}`);
     }).catch((error) => {

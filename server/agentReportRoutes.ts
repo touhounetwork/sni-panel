@@ -30,13 +30,23 @@ import { completeLookingGlassAgentTask, updateLookingGlassAgentTaskProgress, typ
 import { completeIperf3AgentTask } from "./iperf3AgentTasks";
 import { claimLinkSpeedTask, reportLinkSpeedTask } from "./linkSpeedTasks";
 import { completePluginAgentTask } from "./pluginAgentTasks";
+import { completeStreamUnlockAgentTask, updateStreamUnlockAgentTaskProgress } from "./streamUnlockAgentTasks";
+import type { StreamUnlockFamily } from "../shared/streamUnlock";
+
+function normalizeStreamUnlockFamily(value: unknown): StreamUnlockFamily {
+  const family = String(value || "").trim().toLowerCase();
+  return family === "ipv4" || family === "ipv6" ? family : "both";
+}
 import { getAgentHostIdentityFromRequest } from "./agentAuth";
 import { applyTrafficMultiplier, normalizeTrafficMultiplier } from "../shared/trafficMultiplier";
 import { planTrafficBytes } from "../shared/planTraffic";
 import { mapWithConcurrency } from "./asyncPool";
 import { forwardGroupProbeTopologyKey, tunnelProbeTopologyKey } from "./probeTopology";
+import { isReverseTunnel } from "../shared/tunnelDirection";
+import { observeReverseTunnelConnection, reverseTunnelProbeKey } from "./reverseTunnelStatus";
 import { trafficBillingUserLockKey, withKeyedTaskLock } from "./keyedTaskLock";
 import { isTunnelRelayFailover, tunnelRelayCandidates } from "../shared/tunnelRelay";
+import { tunnelRuntimeFamily } from "./tunnelRuntimePlan";
 import { exitGroupUsesMultipleExits } from "../shared/exitStrategy";
 import { isRuleLatencyReportMethodCompatible } from "../shared/latencyProbe";
 import { completeSupportBundleHost } from "./supportBundle";
@@ -116,10 +126,12 @@ export function trafficAccountingHostIds(
   extraExitHostIds: Set<number> | undefined,
 ) {
   if (!tunnel) return new Set([Number(rule.hostId || 0)]);
+  // SNI 隧道规则的流量由出口分流器按规则上报（本地 SNI 分流），先于上游
+  // GOST 共享出口改为入口计数的规则判断。
   if (String(rule?.sni || "").trim() && Number(rule?.sniSplitterPort || 0) > 0) {
     return new Set([Number(tunnel.exitHostId || 0)]);
   }
-  if (isForwardXTunnel(tunnel)) {
+  if (isForwardXTunnel(tunnel) || tunnelRuntimeFamily(tunnel) === "gost") {
     return entryHostIds && entryHostIds.size > 0
       ? new Set(entryHostIds)
       : new Set([Number(tunnel.entryHostId || 0)]);
@@ -372,6 +384,14 @@ export async function validateTunnelProbeSource(
   const topologyKey = String((report as any).topologyKey || "");
   const expectedTopologyKey = context?.topologyKey || tunnelProbeTopologyKey(tunnel, hops, exitNodes);
   if (topologyKey && topologyKey !== expectedTopologyKey) return false;
+  if (isReverseTunnel(tunnel)) {
+    const gost = tunnel.mode === "tls";
+    return Number(hostId) === Number(tunnel.entryHostId)
+      && topologyKey === expectedTopologyKey
+      && report.probeKey === reverseTunnelProbeKey(tunnel)
+      && Number(report.targetPort) === Number(gost ? tunnel.reverseListenPort : tunnel.listenPort)
+      && (!gost || report.method === "gost-reverse");
+  }
   const hopIndex = Number(report.hopIndex);
   const hopCount = Number(report.hopCount);
   if (Number.isInteger(hopIndex) && Number.isInteger(hopCount) && hopCount > 0) {
@@ -618,6 +638,48 @@ agentRouter.post("/api/agent/link-speed-result", async (req: Request, res: Respo
     if (!host) { res.status(401).json({ error: "Invalid token" }); return; }
     res.json({ success: reportLinkSpeedTask(host.id, req.body?.result) });
   } catch { res.status(500).json({ error: "Speed test report failed" }); }
+});
+agentRouter.post("/api/agent/stream-unlock-progress", async (req: Request, res: Response) => {
+  try {
+    const host = await getAgentHostIdentityFromRequest(req);
+    if (!host) { res.status(401).json({ error: "Invalid token" }); return; }
+    const result = req.body?.result;
+    if (!result?.taskId) { res.status(400).json({ error: "result.taskId is required" }); return; }
+    const accepted = updateStreamUnlockAgentTaskProgress(Number(host.id), {
+      taskId: String(result.taskId), probeVersion: String(result.probeVersion || "1"), family: normalizeStreamUnlockFamily(result.family),
+      exitIPv4: result.exitIPv4 ? String(result.exitIPv4) : undefined,
+      exitIPv6: result.exitIPv6 ? String(result.exitIPv6) : undefined,
+      providers: Array.isArray(result.providers) ? result.providers.slice(0, 32) : [],
+      dns: Array.isArray(result.dns) ? result.dns.slice(0, 32).map((item: any) => ({ ...item, family: String(item?.family || "") })) : [],
+      startedAt: String(result.startedAt || new Date().toISOString()), finishedAt: String(result.finishedAt || ""),
+      error: result.error ? String(result.error).slice(0, 500) : undefined,
+    });
+    res.json({ success: accepted });
+  } catch (error) {
+    console.error("[Agent StreamUnlockProgress] Error:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+agentRouter.post("/api/agent/stream-unlock-result", async (req: Request, res: Response) => {
+  try {
+    const host = await getAgentHostIdentityFromRequest(req);
+    if (!host) { res.status(401).json({ error: "Invalid token" }); return; }
+    const result = req.body?.result;
+    if (!result?.taskId) { res.status(400).json({ error: "result.taskId is required" }); return; }
+    const accepted = completeStreamUnlockAgentTask(Number(host.id), {
+      taskId: String(result.taskId), probeVersion: String(result.probeVersion || "1"), family: normalizeStreamUnlockFamily(result.family),
+      exitIPv4: result.exitIPv4 ? String(result.exitIPv4) : undefined,
+      exitIPv6: result.exitIPv6 ? String(result.exitIPv6) : undefined,
+      providers: Array.isArray(result.providers) ? result.providers.slice(0, 32) : [],
+      dns: Array.isArray(result.dns) ? result.dns.slice(0, 32).map((item: any) => ({ ...item, family: String(item?.family || "") })) : [],
+      startedAt: String(result.startedAt || new Date().toISOString()), finishedAt: String(result.finishedAt || new Date().toISOString()),
+      error: result.error ? String(result.error).slice(0, 500) : undefined,
+    });
+    res.json({ success: accepted });
+  } catch (error) {
+    console.error("[Agent StreamUnlock] Error:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
 });
 agentRouter.post("/api/agent/iperf3-result", async (req: Request, res: Response) => {
   try {
@@ -1176,6 +1238,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
         const accepted = acceptedTunnelReports.has(report);
         const latencyValue = typeof report.latencyMs === "number" && report.latencyMs > 0 ? report.latencyMs : null;
         const isTimeout = !!report.isTimeout || latencyValue === null;
+        if (isReverseTunnel(tunnel)) observeReverseTunnelConnection(tunnel, !isTimeout);
         const seriesKey = cleanTunnelSeriesKey(report.seriesKey);
         const hopIndex = Number(report.hopIndex);
         const hopCount = Number(report.hopCount);

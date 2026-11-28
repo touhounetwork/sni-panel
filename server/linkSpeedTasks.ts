@@ -9,6 +9,7 @@ import {
   type LinkSpeedSample,
 } from "../shared/linkSpeed";
 import type { SpeedPlan, SpeedComponent } from "./linkSpeedPlan";
+import { APP_VERSION } from "../shared/versions";
 
 export type LinkSpeedTask = {
   taskId: string;
@@ -144,6 +145,18 @@ export function createLinkSpeedJob(
       route: plan.route,
       samples: [],
       createdAt: new Date().toISOString(),
+      benchmark: {
+        formatVersion: 1,
+        panelVersion: APP_VERSION,
+        generatedAt: new Date().toISOString(),
+        durationSeconds: status.duration,
+        offeredRateMbps: status.rateMbps,
+        routeHostIds: plan.route.map((node) => node.hostId),
+        agentVersions: Object.fromEntries(
+          plan.route.map((node) => [String(node.hostId), String(node.agentVersion || "unknown")]),
+        ),
+        methodology: "按所列节点路径建立临时测速链路，分别进行上传和下载实测；不包含用户到入口及出口到业务目标的链路。",
+      },
     },
   };
   jobs.set(job.status.id, job);
@@ -274,18 +287,23 @@ export function reportLinkSpeedTask(hostId: number, report: any) {
     }
     return true;
   }
-  if (
-    report.sample &&
-    (report.sample.direction === "upload" ||
-      report.sample.direction === "download")
-  ) {
-    const sample = report.sample as LinkSpeedSample;
+  // Keep legacy single-point reports compatible with older Agents.
+  const samples = Array.isArray(report.samples)
+    ? report.samples.slice(0, 64)
+    : report.sample ? [report.sample] : [];
+  for (const sample of samples as LinkSpeedSample[]) {
+    if (!sample || (sample.direction !== "upload" && sample.direction !== "download"))
+      continue;
+    const last = job.status.samples.at(-1);
     if (
       [sample.elapsedMs, sample.bytes, sample.mbps].every(
         (n) => Number.isFinite(n) && n >= 0,
       ) &&
       sample.elapsedMs <= (job.status.duration + 5) * 1000 &&
-      job.status.samples.length < 300
+      job.status.samples.length < 800 &&
+      !(last?.direction === "download" && sample.direction === "upload") &&
+      (last?.direction !== sample.direction ||
+        (sample.elapsedMs > last.elapsedMs && sample.bytes >= last.bytes))
     ) {
       job.status.state = sample.direction;
       job.status.samples.push({

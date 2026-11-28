@@ -51,6 +51,8 @@ import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SlidingTabsList, type SlidingTabItem } from "@/components/ui/sliding-tabs";
+import { useConfirmDialog } from "@/components/ui/confirm-dialog";
+import { SubscriptionStatusTabs, type SubscriptionListStatus } from "@/components/SubscriptionStatusTabs";
 import DataSectionLoading from "@/components/DataSectionLoading";
 import { pollingInterval } from "@/lib/polling";
 import { getTunnelRouteText } from "@/lib/tunnelDisplay";
@@ -81,6 +83,8 @@ import {
   Mail,
   MoreHorizontal,
   Pencil,
+  Search,
+  XCircle,
 } from "lucide-react";
 import { useState, useEffect, useMemo, type ElementType } from "react";
 import { toast } from "@/lib/localizedToast";
@@ -90,11 +94,9 @@ import { FORWARD_TYPES } from "@shared/forwardTypes";
 
 function formatBytes(bytes: number | string | null | undefined): string {
   const num = Number(bytes);
-  if (!num || isNaN(num) || num === 0) return "0 B";
-  const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(Math.abs(num)) / Math.log(k));
-  return parseFloat((num / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
+  if (!Number.isFinite(num) || num <= 0) return "0 GB";
+  const gigabytes = num / (1024 ** 3);
+  return `${parseFloat(gigabytes.toFixed(2))} GB`;
 }
 
 function parseTrafficInputGB(value: string): number {
@@ -354,10 +356,16 @@ function UsersContent() {
     placeholderData: (previousData) => previousData,
   });
   const subscriptionPageRequest = usePersistentPageRequest("forwardx.users.subscriptions.page", 20);
+  const [subscriptionStatus, setSubscriptionStatus] = useState<SubscriptionListStatus>("active");
+  const confirmDialog = useConfirmDialog();
   const subscriptionPageQuery = trpc.plans.subscriptionsPage.useQuery({
     page: subscriptionPageRequest.page,
     pageSize: subscriptionPageRequest.pageSize,
-  }, { enabled: currentUser?.role === "admin" && manageType === "subscriptions", placeholderData: (previousData) => previousData });
+    status: subscriptionStatus,
+  }, {
+    enabled: currentUser?.role === "admin" && manageType === "subscriptions",
+    refetchInterval: pollingInterval("slow"),
+  });
   const allSubscriptions = subscriptionPageQuery.data?.items || [];
   const subscriptionsLoading = subscriptionPageQuery.isLoading;
   const enterUserBackend = trpc.users.enterUserBackend.useMutation();
@@ -433,7 +441,8 @@ function UsersContent() {
   }, [currentUser, setLocation]);
 
   const userPageRequest = usePersistentPageRequest("forwardx.users.page", 20);
-  const userPageInput = { page: userPageRequest.page, pageSize: userPageRequest.pageSize } as const;
+  const [userSearch, setUserSearch] = useState("");
+  const userPageInput = { page: userPageRequest.page, pageSize: userPageRequest.pageSize, search: userSearch } as const;
   const userPageQuery = trpc.users.listPage.useQuery(userPageInput, {
     enabled: currentUser?.role === "admin" && manageType === "accounts",
     placeholderData: (previousData) => previousData,
@@ -669,6 +678,7 @@ function UsersContent() {
       utils.users.summary.invalidate();
       utils.plans.subscriptions.invalidate();
       utils.plans.subscriptionsPage.invalidate();
+      utils.plans.mySubscriptions.invalidate();
       toast.success(translateText("订阅到期时间已更新"));
       setShowExtendDialog(false);
       setExtendSubscriptionId(null);
@@ -677,6 +687,30 @@ function UsersContent() {
     },
     onError: (err) => toast.error(err.message || translateText("更新订阅到期时间失败")),
   });
+
+  const deleteExpiredSubscription = trpc.plans.deleteExpiredSubscription.useMutation({
+    onSuccess: async () => {
+      toast.success(translateText("已删除过期订阅"));
+      await Promise.all([
+        utils.plans.subscriptions.invalidate(),
+        utils.plans.subscriptionsPage.invalidate(),
+        utils.plans.mySubscriptions.invalidate(),
+      ]);
+    },
+    onError: (error) => toast.error(error.message || translateText("删除订阅记录失败")),
+  });
+
+  const confirmDeleteExpiredSubscription = async (sub: any) => {
+    const user = userLabel({ username: sub.username, name: sub.name, id: sub.userId });
+    const plan = sub.planName || translateText("套餐 #{0}", [sub.planId]);
+    const confirmed = await confirmDialog({
+      title: translateText("删除订阅记录"),
+      description: translateText("确认删除“{0}”记录？支付和余额流水会继续保留。", [`${user} · ${plan}`]),
+      confirmText: translateText("删除"),
+      tone: "destructive",
+    });
+    if (confirmed) deleteExpiredSubscription.mutate({ id: Number(sub.id) });
+  };
 
   const cancelSubscriptionMutation = trpc.plans.cancelSubscription.useMutation({
     onMutate: (variables) => {
@@ -702,6 +736,14 @@ function UsersContent() {
       setHiddenCancelledSubscriptionIds((ids) => ids.filter((item) => item !== id));
       toast.error(err.message || translateText("取消订阅失败"));
     },
+  });
+  const setSubscriptionSelfRenewalMutation = trpc.plans.setSubscriptionSelfRenewal.useMutation({
+    onSuccess: (_result, variables) => {
+      utils.plans.subscriptions.invalidate();
+      utils.plans.subscriptionsPage.invalidate();
+      toast.success(variables.allowSelfRenew ? translateText("已允许用户自行续费") : translateText("已关闭用户自行续费"));
+    },
+    onError: (err) => toast.error(err.message || translateText("更新续费设置失败")),
   });
 
   const adminCount = Number(userSummary?.adminUsers ?? userPageQuery.data?.adminItems ?? 0);
@@ -1295,6 +1337,38 @@ function UsersContent() {
         <DataSectionLoading className="sm:hidden" label={translateText("正在加载用户数据")} minHeight="min-h-[220px]" />
       )}
 
+      <div className="flex flex-col gap-2 rounded-lg border border-border/40 bg-card/60 p-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="relative w-full sm:max-w-sm">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={userSearch}
+            onChange={(event) => {
+              setUserSearch(event.target.value);
+              userPageRequest.setPage(1);
+            }}
+            placeholder={translateText("搜索用户名 / 姓名 / 邮箱 / 备注 / ID")}
+            aria-label={translateText("搜索用户")}
+            className="h-9 pl-8 pr-8 text-sm"
+          />
+          {userSearch && (
+            <button
+              type="button"
+              aria-label={translateText("清空搜索")}
+              className="absolute right-2 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              onClick={() => {
+                setUserSearch("");
+                userPageRequest.setPage(1);
+              }}
+            >
+              <XCircle className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+          {Number(userPageQuery.data?.totalItems || 0)} / {Number(userSummary?.totalUsers ?? userPageQuery.data?.totalItems ?? 0)} {translateText("个用户")}
+        </span>
+      </div>
+
       {!isLoading && users && users.length > 0 && (
         <AutoAnimateContainer className="space-y-3 sm:hidden">
           {pagedUsers.map((u: any) => {
@@ -1415,8 +1489,8 @@ function UsersContent() {
           <div className="h-14 w-14 rounded-2xl bg-muted/30 flex items-center justify-center mb-4">
             <UsersIcon className="h-7 w-7 opacity-40" />
           </div>
-          <p className="text-base font-medium">{translateText("暂无其他用户")}</p>
-          <p className="mt-1 text-sm text-muted-foreground/80">{translateText("点击添加用户创建账号")}</p>
+          <p className="text-base font-medium">{userSearch.trim() ? translateText("没有匹配用户") : translateText("暂无其他用户")}</p>
+          <p className="mt-1 text-sm text-muted-foreground/80">{userSearch.trim() ? translateText("请调整搜索条件") : translateText("点击添加用户创建账号")}</p>
         </div>
       )}
 
@@ -1617,8 +1691,8 @@ function UsersContent() {
               <div className="h-16 w-16 rounded-2xl bg-muted/30 flex items-center justify-center mb-4">
                 <UsersIcon className="h-8 w-8 opacity-40" />
               </div>
-              <p className="text-lg font-medium">{translateText("暂无其他用户")}</p>
-              <p className="text-sm mt-1 text-muted-foreground/80">{translateText("点击\"添加用户\"按钮创建新用户")}</p>
+              <p className="text-lg font-medium">{userSearch.trim() ? translateText("没有匹配用户") : translateText("暂无其他用户")}</p>
+              <p className="text-sm mt-1 text-muted-foreground/80">{userSearch.trim() ? translateText("请调整搜索条件") : translateText("点击\"添加用户\"按钮创建新用户")}</p>
             </div>
           )}
         </CardContent>
@@ -1629,6 +1703,10 @@ function UsersContent() {
         </TabsContent>
 
         <TabsContent value="subscriptions" className="space-y-4 data-[state=inactive]:hidden">
+          <SubscriptionStatusTabs value={subscriptionStatus} onChange={(next) => {
+            setSubscriptionStatus(next);
+            subscriptionPageRequest.setPage(1);
+          }}>
           {subscriptionsLoading ? (
             <DataSectionLoading label={translateText("正在加载订阅数据")} minHeight="min-h-[240px]" />
           ) : visibleSubscriptions.length === 0 ? (
@@ -1636,8 +1714,7 @@ function UsersContent() {
               <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-muted/30">
                 <Package className="h-7 w-7 opacity-40" />
               </div>
-              <p className="text-base font-medium">{translateText("暂无用户订阅")}</p>
-              <p className="mt-1 text-sm text-muted-foreground/80">{translateText("分配或购买套餐后会显示在这里。")}</p>
+              <p className="text-base font-medium">{translateText(subscriptionStatus === "active" ? "暂无有效订阅" : "暂无过期订阅")}</p>
             </div>
           ) : (
             <>
@@ -1654,11 +1731,11 @@ function UsersContent() {
                       <CardContent className="space-y-3 p-4">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
-                            <p className="truncate text-sm font-semibold">{userLabel({ username: sub.username, name: sub.name, id: sub.userId })}</p>
-                            <p className="mt-1 truncate text-xs text-muted-foreground">{sub.planName || translateText("套餐 #{0}", [sub.planId])}</p>
+                            <p className="truncate text-sm font-semibold">{translateText("用户：{0}", [userLabel({ username: sub.username, name: sub.name, id: sub.userId })])}</p>
+                            <p className="mt-1 truncate text-xs text-muted-foreground">{translateText("套餐：{0}", [sub.planName || translateText("套餐 #{0}", [sub.planId])])}</p>
                           </div>
                           <Badge variant={active ? "default" : "secondary"} className="shrink-0 text-[11px]">
-                            {subscriptionStatusLabel(sub.status)}
+                            {subscriptionStatusLabel(subscriptionStatus)}
                           </Badge>
                         </div>
 
@@ -1677,14 +1754,18 @@ function UsersContent() {
                             <p className="text-muted-foreground">{translateText("套餐额度")}</p>
                             <p className="mt-1 break-words font-medium">{trafficLimit > 0 ? formatBytes(trafficLimit) : translateText("不限")}</p>
                           </div>
+                          <div className="min-w-0 rounded-md bg-muted/25 p-2">
+                            <p className="text-muted-foreground" title={translateText("当前用户的已用流量，多个套餐共用统计。")}>{translateText("用户已用流量")}</p>
+                            <p className="mt-1 break-words font-medium tabular-nums">{formatBytes(sub.userTrafficUsed)}</p>
+                          </div>
                           {purchasedAddonBytes > 0 && (
-                            <div className="min-w-0 rounded-md bg-muted/25 p-2">
+                            <div className={`min-w-0 rounded-md bg-muted/25 p-2 ${grantedAddonBytes > 0 ? "" : "col-span-2"}`}>
                               <p className="text-muted-foreground">{translateText("已购附加流量")}</p>
                               <p className="mt-1 break-words font-medium">{formatBytes(purchasedAddonBytes)}</p>
                             </div>
                           )}
                           {grantedAddonBytes > 0 && (
-                            <div className="min-w-0 rounded-md bg-muted/25 p-2">
+                            <div className={`min-w-0 rounded-md bg-muted/25 p-2 ${purchasedAddonBytes > 0 ? "" : "col-span-2"}`}>
                               <p className="text-muted-foreground">{translateText("管理员加赠")}</p>
                               <p className="mt-1 break-words font-medium">{formatBytes(grantedAddonBytes)}</p>
                             </div>
@@ -1699,15 +1780,30 @@ function UsersContent() {
                           </div>
                         </div>
 
+                        {sub.source === "admin" && sub.status !== "cancelled" && (
+                          <div className="flex items-center justify-between gap-3 rounded-md border border-border/50 px-3 py-2">
+                            <div className="min-w-0">
+                              <p className="text-xs font-medium">{translateText("允许用户自行续费")}</p>
+                              <p className="mt-0.5 text-[11px] text-muted-foreground">{translateText("续费按当前套餐价格支付")}</p>
+                            </div>
+                            <Switch
+                              className="shrink-0"
+                              checked={sub.allowSelfRenew === true || Number(sub.allowSelfRenew) === 1}
+                              disabled={setSubscriptionSelfRenewalMutation.isPending}
+                              onCheckedChange={(allowSelfRenew) => setSubscriptionSelfRenewalMutation.mutate({ id: Number(sub.id), allowSelfRenew })}
+                            />
+                          </div>
+                        )}
+
                         <div className="flex flex-wrap gap-2 pt-1">
-                          <Button
+                          {active && <Button
                             type="button"
                             variant="outline"
                             size="sm"
                             className="h-8 flex-1 px-2 text-xs sm:flex-none"
                             onClick={() => openAddonDialog(sub)}
                             disabled={!canAddAddon || adminAddTrafficAddonMutation.isPending}
-                          >{translateText("加赠流量")}</Button>
+                          >{translateText("加赠流量")}</Button>}
                           <Button
                             type="button"
                             variant="outline"
@@ -1715,15 +1811,22 @@ function UsersContent() {
                             className="h-8 flex-1 px-2 text-xs sm:flex-none"
                             onClick={() => openExtendDialog(sub)}
                             disabled={!canChangeExpiry || extendSubscriptionMutation.isPending}
-                          >{translateText("更改到期")}</Button>
-                          <Button
+                          >{translateText(active ? "更改到期" : "续期")}</Button>
+                          {active ? <Button
                             type="button"
                             variant="outline"
                             size="sm"
                             className="h-8 flex-1 px-2 text-xs text-destructive hover:text-destructive sm:flex-none"
                             disabled={!active || cancelSubscriptionMutation.isPending}
                             onClick={() => openCancelSubscriptionDialog(sub)}
-                          >{translateText("取消")}</Button>
+                          >{translateText("取消")}</Button> : <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-8 flex-1 px-2 text-xs text-destructive hover:text-destructive sm:flex-none"
+                            disabled={deleteExpiredSubscription.isPending}
+                            onClick={() => { void confirmDeleteExpiredSubscription(sub); }}
+                          >{translateText("删除")}</Button>}
                         </div>
                       </CardContent>
                     </Card>
@@ -1733,6 +1836,7 @@ function UsersContent() {
               <PersistentPagination pagination={subscriptionPagination} />
             </>
           )}
+          </SubscriptionStatusTabs>
         </TabsContent>
       </Tabs>
 

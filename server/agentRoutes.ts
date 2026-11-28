@@ -2,9 +2,10 @@ import { Router, Request, Response, NextFunction, type RequestHandler } from "ex
 import * as db from "./db";
 import { AGENT_VERSION } from "./_core/systemRouter";
 import { AGENT_ASSET_NAME_SET, getOrFetchAgentAssetPath } from "./agentAssets";
+import { registerMimicBuildCacheRoutes } from "./mimicBuildCache";
+import { registerAgentDiscoveryRoutes } from "./agentDiscovery";
 import { appendPanelLog } from "./_core/panelLogger";
 import { generateInstallScript } from "./agentInstallScripts";
-import { isNginxForwardProtocolEnabled } from "../shared/forwardTypes";
 import { registerAgentEventClient, unregisterAgentEventClient, supersedeAgentEventClient } from "./agentEvents";
 import { agentInstallationGate, agentSupersededResponse, claimAgentInstallation, normalizeAgentInstallationId } from "./agentInstallation";
 import { agentEncryptionMiddleware, getAgentTunneledPath } from "./agentEncryptionMiddleware";
@@ -73,7 +74,7 @@ function fenceAgentInstallation(handler: RequestHandler): RequestHandler {
         release = await agentInstallationGate.acquire(token, registering);
         if (res.destroyed || res.writableEnded) return;
         if (!registering) {
-          const host = await db.getAgentAuthHostIdentity(token);
+          const host = await db.getAgentAuthHostIdentity(token, { installationId: normalizeAgentInstallationId((req as any).agentInstallationId) || undefined });
           if (host?.agentInstallationId && host.agentInstallationId !== normalizeAgentInstallationId((req as any).agentInstallationId)) {
             res.json(agentSupersededResponse);
             return;
@@ -93,14 +94,6 @@ function fenceAgentInstallation(handler: RequestHandler): RequestHandler {
 }
 const VERBOSE_AGENT_EVENTS = /^(1|true|yes|on)$/i.test(String(process.env.FORWARDX_VERBOSE_AGENT_EVENTS || ""));
 
-function parseForwardProtocolSettings(value: string | null | undefined) {
-  if (!value) return null;
-  try {
-    return JSON.parse(value) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
 const AGENT_FIREWALL_COUNTER_REFRESH_VERSION = "2.2.178";
 const AGENT_PROTOCOL_GUARD_BACKEND_VERSION = "2.2.127";
 
@@ -234,7 +227,7 @@ async function openOwnedAgentEventStream(input: {
     res.end();
     return;
   }
-  const host = await db.getHostByAgentToken(token);
+  const host = await db.getHostByAgentToken(token, normalizeAgentInstallationId(input.installationId) || undefined);
   if (!host) {
     const migratedTo = await db.getSetting("migratedToPanelUrl");
     if (migratedTo) {
@@ -245,7 +238,7 @@ async function openOwnedAgentEventStream(input: {
     return;
   }
   const agentVersion = normalizeAgentText(input.agentVersion, 64);
-  const identity = await db.getAgentAuthHostIdentity(token);
+  const identity = await db.getAgentAuthHostIdentity(token, { installationId: normalizeAgentInstallationId(input.installationId) || undefined });
   if (identity?.agentInstallationId && identity.agentInstallationId !== normalizeAgentInstallationId(input.installationId)) {
     res.status(200);
     setAgentEventStreamHeaders(res, "close");
@@ -315,6 +308,9 @@ async function openOwnedAgentEventStream(input: {
   req.once("close", cleanup);
   eventStream.onClose(cleanup);
 }
+
+// Enrollment has its own discovery key, before an Agent credential exists.
+registerAgentDiscoveryRoutes(agentRouter);
 
 // 为所有 /api/agent/* POST 接口启用加密中间件（GET install.sh 等不需要）
 agentRouter.use("/api/agent", (req, res, next) => {
@@ -460,15 +456,31 @@ agentApiRouter.post("/api/agent/register", async (req: Request, res: Response) =
     const nextCpuInfo = normalizeAgentText(cpuInfo, 256);
     const nextAgentVersion = normalizeAgentText(agentVersion, 64);
 
-    const existingHost = await db.getHostByAgentToken(token);
+    const isBatchRegistration = agentToken.registrationMode === "batch";
+    if (isBatchRegistration && !installationId) {
+      res.status(400).json({ error: "Batch registration requires an Agent installation identity" });
+      return;
+    }
+    const existingHost = isBatchRegistration
+      ? await db.getHostByAgentInstallation(token, installationId)
+      : await db.getHostByAgentToken(token);
     // Tokens issued through the former ordinary-user endpoint must not create
     // new hosts. Hosts already registered with them keep working (the Agent
     // re-registers on every start); only a new registration needs an admin issuer.
+    // Discovery tokens follow the same rule: an owner later disabled or demoted
+    // cannot enroll further hosts. Check before consuming a batch slot.
     if (!existingHost) {
       const issuer = await db.getUserById(agentToken.userId);
       if (!issuer || issuer.role !== "admin" || issuer.accountEnabled === false) {
         appendPanelLog("warn", `[AgentRegister] rejected untrusted token issuer user=${agentToken.userId}`);
         res.status(403).json({ error: "Agent registration requires an enabled administrator-issued token" });
+        return;
+      }
+    }
+    if (isBatchRegistration && !existingHost) {
+      const claimed = await db.claimBatchAgentRegistration(token);
+      if (!claimed) {
+        res.status(409).json({ error: "Batch registration limit reached or token expired" });
         return;
       }
     }
@@ -509,6 +521,7 @@ agentApiRouter.post("/api/agent/register", async (req: Request, res: Response) =
         isOnline: true,
         lastHeartbeat: new Date(),
       });
+      await db.markAgentTokenUsed(token, existingHost.id, existingHost.lastHeartbeat ? existingHost.createdAt : new Date());
       if (entryChanged) {
         const updatedHost = await db.getHostById(existingHost.id);
         if (!updatedHost || !await observeIpSwitchAddress(updatedHost)) {
@@ -605,7 +618,6 @@ agentRouter.get("/api/agent/install.sh", async (req: Request, res: Response) => 
       githubAcceleratorEnabled: settings.githubAcceleratorEnabled === "true",
       githubAcceleratorUrl: settings.githubAcceleratorUrl || "",
       preferPanelInstall: settings.agentPreferPanelInstall === "true",
-      installNginx: isNginxForwardProtocolEnabled(parseForwardProtocolSettings(settings.forwardProtocols)),
       migrationFallbackPanelUrl: migrationFallbackEnabled ? panelMigration?.fallbackPanelUrl : undefined,
       panelMigrationId: migrationFallbackEnabled ? panelMigration?.id : undefined,
       panelMigrationStartedAt: migrationFallbackEnabled ? panelMigration?.startedAt : undefined,
@@ -641,5 +653,7 @@ agentRouter.get("/api/agent/assets/:version/:asset", async (req: Request, res: R
   res.setHeader("Content-Disposition", `attachment; filename="${asset}"`);
   res.sendFile(filePath);
 });
+
+registerMimicBuildCacheRoutes(agentRouter);
 
 export { agentRouter };

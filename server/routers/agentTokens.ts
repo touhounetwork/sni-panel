@@ -5,6 +5,7 @@ import { nanoid } from "nanoid";
 import { adminProcedure, router } from "../_core/trpc";
 import * as db from "../db";
 import { maskToken } from "./helpers";
+import { configureAgentDiscovery } from "../agentDiscovery";
 import { isHostStatusOnline } from "../hostStatusNotifier";
 import { hostAgentPanelUrlOverride } from "../../shared/agentPanelUrl";
 import { supersedeAgentEventClient } from "../agentEvents";
@@ -26,11 +27,13 @@ function ruleOwnerSummary(owners: Array<{ userId: number; username: string | nul
 export const agentTokensRouter = router({
   list: adminProcedure.query(async () => {
     const tokens = await db.getAgentTokens();
-    return tokens.map((token: any) => ({
+    return tokens.filter((token: any) => !token.discoveryRegistrationId || token.host).map((token: any) => ({
       ...token,
+      discoveryRegistrationId: undefined,
       token: maskToken(token.token),
     }));
   }),
+  // 本地保留：管理员手动新建单台主机 Token（与自动发现并存，决定 5）。
   create: adminProcedure
     .input(z.object({ description: z.string().max(200).optional() }))
     .mutation(async ({ ctx, input }) => {
@@ -42,13 +45,15 @@ export const agentTokensRouter = router({
       });
       return { id, token };
     }),
+  configureDiscovery: adminProcedure
+    .input(z.object({ enabled: z.boolean().optional(), rotate: z.boolean().optional() }))
+    .mutation(({ ctx, input }) => configureAgentDiscovery(ctx.user.id, input)),
   update: adminProcedure
-    .input(z.object({ id: z.number(), description: z.string().max(200).nullable().optional() }))
+    .input(z.object({ id: z.number().int().positive(), description: z.string().max(200).nullable().optional() }))
     .mutation(async ({ input }) => {
       const token = await db.getAgentTokenById(input.id);
       if (!token) throw new Error("Token 不存在");
-      const description = input.description?.trim() || null;
-      await db.updateAgentTokenDescription(input.id, description);
+      await db.updateAgentTokenDescription(input.id, input.description?.trim() || null);
       return { success: true };
     }),
   reorder: adminProcedure

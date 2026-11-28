@@ -22,3 +22,15 @@ test("reuse confirmation applies to offline bindings too, with explicit cancel a
   assert.match(source, /copyToClipboard\(reuseInstall\.command\)/);
   assert.match(source, /确认并复制/);
 });
+
+test("unified enrollment sits beside manual token creation without batch enrollment UI", () => {
+  assert.match(source, /configureDiscovery\.useMutation/);
+  assert.match(source, /api\/agent\/discovery\.sh/);
+  // Local decision 5: manual creation stays; the 301 batch enrollment UI is superseded.
+  assert.match(source, /agentTokens\.create\.useMutation/);
+  assert.doesNotMatch(source, /EnrollmentCard|DEV_ENROLLMENT|registrationMode/);
+  const dialog = source.slice(source.indexOf('<Dialog open={showCreate}'), source.indexOf('<Dialog open={!!editingToken}'));
+  for (const label of ["安装命令", "卸载命令", "升级命令"]) assert.ok(dialog.includes(`label={translateText("${label}")}`));
+  assert.doesNotMatch(dialog, /<details|<summary/);
+  assert.match(dialog, /max-w-\[42rem\]/);
+});
