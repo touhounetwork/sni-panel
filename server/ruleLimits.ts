@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, or, gt } from "drizzle-orm";
-import { forwardRules } from "../drizzle/schema";
+import { forwardGroupMembers, forwardRules } from "../drizzle/schema";
 import * as db from "./db";
 import { ruleLimitReason, isAdminManagedRule } from "../shared/ruleLimits";
 import { pushAgentRefresh } from "./agentEvents";
@@ -73,15 +73,21 @@ export async function recordRuleQuotaTraffic(items: db.TrafficStatBatchItem[], c
     .filter(rule => isAdminManagedRule(rule) || rule.quotaUsedIn != null);
   const missingIds = policies.filter(rule => rule.quotaUsedIn == null).map(rule => Number(rule.id));
   const totals = await cumulativeRuleTraffic(missingIds);
-  for (const policy of policies) {
-    const id = Number(policy.id); const delta = deltas.get(id)!;
-    const total = totals.get(id) || delta;
-    // Stats already include this report. On first initialization, subtract its
-    // delta from the baseline; COALESCE still handles a concurrent initializer.
-    await executeRaw(`UPDATE ${q("forward_rules")} SET
-      ${q("quotaUsedIn")} = COALESCE(${q("quotaUsedIn")}, ?) + ?,
-      ${q("quotaUsedOut")} = COALESCE(${q("quotaUsedOut")}, ?) + ? WHERE ${q("id")} = ?`,
-    [Math.max(0, total.bytesIn - delta.bytesIn), delta.bytesIn, Math.max(0, total.bytesOut - delta.bytesOut), delta.bytesOut, id]);
+  // Stats already include this report. On first initialization, subtract its
+  // delta from the baseline; COALESCE still handles a concurrent initializer.
+  // One statement per 200 rules instead of one per rule.
+  for (let index = 0; index < policies.length; index += 200) {
+    const batch = policies.slice(index, index + 200).map((policy) => {
+      const id = Number(policy.id); const delta = deltas.get(id)!;
+      const total = totals.get(id) || delta;
+      return { id, baseIn: Math.max(0, total.bytesIn - delta.bytesIn), addIn: delta.bytesIn, baseOut: Math.max(0, total.bytesOut - delta.bytesOut), addOut: delta.bytesOut };
+    });
+    const params: unknown[] = [];
+    const caseOf = (pick: (row: typeof batch[number]) => number) => `CASE ${q("id")} ${batch.map((row) => { params.push(row.id, pick(row)); return "WHEN ? THEN ?"; }).join(" ")} END`;
+    const setIn = `${q("quotaUsedIn")} = COALESCE(${q("quotaUsedIn")}, ${caseOf((row) => row.baseIn)}) + ${caseOf((row) => row.addIn)}`;
+    const setOut = `${q("quotaUsedOut")} = COALESCE(${q("quotaUsedOut")}, ${caseOf((row) => row.baseOut)}) + ${caseOf((row) => row.addOut)}`;
+    params.push(...batch.map((row) => row.id));
+    await executeRaw(`UPDATE ${q("forward_rules")} SET ${setIn}, ${setOut} WHERE ${q("id")} IN (${batch.map(() => "?").join(",")})`, params);
   }
 }
 
@@ -112,18 +118,26 @@ export async function applyRuleLimitsForRuntime<T extends Record<string, any>>(r
   });
 }
 
-export async function refreshRuleLimitAgents(policy: any) {
-  const rows = [policy, ...await db.getForwardGroupChildRulesForTemplate(Number(policy.id))];
+/** Wakes every Agent that runs any of these logical rules, reading topology in batches. */
+export async function refreshRuleLimitAgents(policies: any | any[]) {
+  const roots = Array.isArray(policies) ? policies : [policies];
+  if (!roots.length) return;
+  const children = (await Promise.all(roots.map(policy => db.getForwardGroupChildRulesForTemplate(Number(policy.id))))).flat();
+  const rows = [...roots, ...children];
   const hosts = new Set<number>(rows.map(rule => Number(rule.hostId)).filter(id => id > 0));
-  for (const tunnelId of new Set(rows.map(rule => Number(rule.tunnelId)).filter(id => id > 0))) {
-    const tunnel = await db.getTunnelById(tunnelId);
-    if (!tunnel) continue;
-    hosts.add(Number(tunnel.entryHostId)); hosts.add(Number(tunnel.exitHostId));
-    for (const hop of await db.getTunnelHops(tunnelId)) hosts.add(Number(hop.hostId));
-    for (const exit of await db.getTunnelExitNodes(tunnelId)) hosts.add(Number(exit.hostId));
-    for (const groupId of [tunnel.entryGroupId, tunnel.exitGroupId].filter(Boolean)) {
-      const group = await db.getForwardGroupById(Number(groupId));
-      for (const member of group?.members || []) if (member.hostId) hosts.add(Number(member.hostId));
+  const tunnelIds = [...new Set(rows.map(rule => Number(rule.tunnelId)).filter(id => id > 0))];
+  if (tunnelIds.length) {
+    const [tunnelRows, hops, exits] = await Promise.all([
+      db.getTunnelsByIds(tunnelIds), db.getTunnelHopsByTunnelIds(tunnelIds), db.getTunnelExitNodesByTunnelIds(tunnelIds),
+    ]);
+    for (const tunnel of tunnelRows as any[]) { hosts.add(Number(tunnel.entryHostId)); hosts.add(Number(tunnel.exitHostId)); }
+    for (const row of [...hops, ...exits] as any[]) hosts.add(Number(row.hostId));
+    const groupIds = [...new Set((tunnelRows as any[]).flatMap(tunnel => [Number(tunnel.entryGroupId || 0), Number(tunnel.exitGroupId || 0)]).filter(id => id > 0))];
+    const connection = await db.getDb();
+    if (connection && groupIds.length) {
+      const members = await connection.select({ hostId: forwardGroupMembers.hostId }).from(forwardGroupMembers)
+        .where(inArray(forwardGroupMembers.groupId, groupIds));
+      for (const member of members as any[]) if (member.hostId) hosts.add(Number(member.hostId));
     }
   }
   // Do not clear tunnel readiness here; the normal reconciler applies the
@@ -131,11 +145,41 @@ export async function refreshRuleLimitAgents(policy: any) {
   for (const id of hosts) if (id > 0) pushAgentRefresh(id, "rule-limits-changed", { urgent: true });
 }
 
-export async function reconcileRuleLimits(ids?: number[], forceRefresh = false) {
+/** Holds each rule's limit lock, in id order so concurrent callers cannot deadlock. */
+function withRuleLimitLocks<T>(ids: number[], task: () => Promise<T>): Promise<T> {
+  const keys = [...new Set(ids.map(Number).filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b);
+  const run = (index: number): Promise<T> => index >= keys.length
+    ? task()
+    : withKeyedTaskLock(`rule-limits:${keys[index]}`, () => run(index + 1));
+  return run(0);
+}
+
+/**
+ * Limits are decided per logical rule, so only calls touching the same rules
+ * serialize; reports from different hosts no longer queue behind one global
+ * lock. The full sweep covers its candidates in chunks with the same locks.
+ */
+export async function reconcileRuleLimits(ids?: number[], forceRefresh = false): Promise<boolean> {
   if (ids?.length === 0) return false;
-  return withKeyedTaskLock("rule-limits-reconcile", async () => {
+  if (!ids) {
+    const candidateIds = (await getRuleLimitPolicies()).map(rule => Number(rule.id));
+    let limited = false;
+    for (let index = 0; index < candidateIds.length; index += 200) {
+      if (await reconcileRuleLimits(candidateIds.slice(index, index + 200), forceRefresh)) limited = true;
+    }
+    return limited;
+  }
+  return withRuleLimitLocks(ids, async () => {
     const candidates = await getRuleLimitPolicies(ids);
     if (!forceRefresh && !candidates.some(rule => Number(rule.trafficLimit) > 0 || rule.expiresAt || rule.ruleLimitReason)) return false;
+    // Nothing needs a baseline and no state changes: skip the write transaction.
+    // Reasons are then pure functions of the rows just read.
+    if (!forceRefresh && !candidates.some(rule => isAdminManagedRule(rule) && rule.quotaUsedIn == null)) {
+      const reasons = await reasonsForPolicies(candidates);
+      if (candidates.every(policy => (policy.ruleLimitReason || null) === (reasons.get(Number(policy.id)) || null))) {
+        return candidates.some(policy => Number(policy.trafficLimit) > 0);
+      }
+    }
     // Keep first-time baseline initialization consistent with traffic reports.
     // Do not perform network/runtime notifications while holding a DB transaction.
     const changedPolicies = await withDatabaseTransaction(async () => {
@@ -148,16 +192,21 @@ export async function reconcileRuleLimits(ids?: number[], forceRefresh = false) 
       for (const policy of policies) {
         const reason = reasons.get(Number(policy.id)) || null;
         const changed = (policy.ruleLimitReason || null) !== reason;
-        if (changed) {
-          await connection.update(forwardRules).set({ ruleLimitReason: reason }).where(eq(forwardRules.id, policy.id));
-          transitions.push({ id: Number(policy.id), reason });
-        }
+        if (changed) transitions.push({ id: Number(policy.id), reason });
         if (changed || forceRefresh) refresh.push(policy);
+      }
+      // One UPDATE per distinct reason instead of one per rule.
+      const idsByReason = new Map<string | null, number[]>();
+      for (const { id, reason } of transitions) idsByReason.set(reason, [...(idsByReason.get(reason) || []), id]);
+      for (const [reason, changedIds] of idsByReason) {
+        for (let index = 0; index < changedIds.length; index += 400) {
+          await connection.update(forwardRules).set({ ruleLimitReason: reason }).where(inArray(forwardRules.id, changedIds.slice(index, index + 400)));
+        }
       }
       return { policies, refresh, transitions };
     });
     for (const transition of changedPolicies.transitions) console.info(`[RuleLimits] rule=${transition.id} state=${transition.reason || "available"}`);
-    for (const policy of changedPolicies.refresh) await refreshRuleLimitAgents(policy);
+    await refreshRuleLimitAgents(changedPolicies.refresh);
     return changedPolicies.policies.some(policy => Number(policy.trafficLimit) > 0);
   });
 }

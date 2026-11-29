@@ -16,7 +16,7 @@ import {
   tunnelLatencyStats,
 } from "../../drizzle/schema";
 import { afterDatabaseTransactionSettled, executeRaw, getDatabaseKind, getDb, insertAndGetId, nowDate, queryRaw, withDatabaseTransaction } from "../dbRuntime";
-import { boolValue, quoteIdentifier, sqlCountAll } from "../dbCompat";
+import { boolValue, quoteIdentifier } from "../dbCompat";
 import { combineHostPortPolicyWithRange, combinePortPolicies, isPortAllowedByPolicy, pickAvailablePort, portPolicyFrom } from "../portPolicy";
 import { releaseHostPortReservations, reserveAvailableHostPort, reserveSpecificHostPort, type HostPortReservation } from "../portReservations";
 import { isReverseTunnel } from "../../shared/tunnelDirection";
@@ -554,6 +554,16 @@ export async function updateTunnel(id: number, data: Partial<InsertTunnel>) {
   if (audit && before) {
     const after = await getTunnelById(id).catch(() => undefined);
     await recordConfigAuditEvent({ resourceType: "tunnel", resourceId: id, hostId: Number((after as any)?.entryHostId || (before as any).entryHostId || 0), action: "update", before, after });
+  }
+}
+
+/** Runtime flag only (never audited), so many tunnels can be reset in one write. */
+export async function setTunnelsNotRunning(tunnelIds: number[]) {
+  const db = await getDb();
+  const ids = [...new Set(tunnelIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+  if (!db || ids.length === 0) return;
+  for (let index = 0; index < ids.length; index += 400) {
+    await db.update(tunnels).set({ isRunning: false, updatedAt: nowDate() } as any).where(inArray(tunnels.id, ids.slice(index, index + 400)));
   }
 }
 
@@ -2023,93 +2033,212 @@ function protocolConflictCondition(_protocol: unknown) {
   return null;
 }
 
-async function getUsedSniSplitterPortsOnHost(hostId: number, excludeRuleIds: number[] = []) {
+function normalizedRuleIds(values: unknown[]) {
+  return Array.from(new Set(values
+    .map((id) => Number(id || 0))
+    .filter((id) => Number.isInteger(id) && id > 0)));
+}
+
+function validListenPort(value: unknown) {
+  const port = Number(value || 0);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 0;
+}
+
+type SniSplitterPortRow = { ruleId: number; hostId: number; port: number };
+
+/**
+ * SNI splitter listeners attributed to `hostIds`: a port-forward rule's own
+ * entry host, a forward chain's exit host (highest-priority enabled host
+ * member) and a tunnel rule's exit host. Only rows that can land on these
+ * hosts are read; `ports` optionally narrows to the ports being checked.
+ */
+async function loadSniSplitterPortRows(hostIds: number[], ports?: number[]): Promise<SniSplitterPortRow[]> {
   const db = await getDb();
-  if (!db) return new Set<number>();
-  const excludedIds = Array.from(new Set(
-    excludeRuleIds
-      .map((id) => Number(id || 0))
-      .filter((id) => Number.isInteger(id) && id > 0),
-  ));
-  const conds: any[] = [
+  const ids = normalizedRuleIds(hostIds);
+  if (!db || ids.length === 0) return [];
+  const portList = ports ? normalizedRuleIds(ports) : undefined;
+  if (portList && portList.length === 0) return [];
+  const live = [
     eq(forwardRules.isForwardGroupTemplate, false),
     eq(forwardRules.isEnabled, true),
     eq(forwardRules.pendingDelete, false),
     sql`${forwardRules.sniSplitterPort} IS NOT NULL`,
     sql`${forwardRules.sniSplitterPort} > 0`,
+    ...(portList ? [inArray(forwardRules.sniSplitterPort, portList)] : []),
   ];
-  if (excludedIds.length > 0) {
-    conds.push(sql`${forwardRules.id} NOT IN (${sql.join(excludedIds.map((id) => sql`${id}`), sql`, `)})`);
-  }
-  const rows = await db.select({
-    ruleId: forwardRules.id,
-    ruleHostId: forwardRules.hostId,
-    groupId: forwardRules.forwardGroupId,
-    groupMode: forwardGroups.groupMode,
-    port: forwardRules.sniSplitterPort,
-    memberId: forwardGroupMembers.id,
-    memberType: forwardGroupMembers.memberType,
-    memberHostId: forwardGroupMembers.hostId,
-    memberPriority: forwardGroupMembers.priority,
-    memberEnabled: forwardGroupMembers.isEnabled,
-  })
-    .from(forwardRules)
-    .innerJoin(forwardGroups, eq(forwardRules.forwardGroupId, forwardGroups.id))
-    .innerJoin(forwardGroupMembers, eq(forwardGroupMembers.groupId, forwardGroups.id))
-    .where(and(...conds));
-
+  const chainGroupRows = await db.selectDistinct({ groupId: forwardGroupMembers.groupId })
+    .from(forwardGroupMembers)
+    .innerJoin(forwardGroups, eq(forwardGroups.id, forwardGroupMembers.groupId))
+    .where(and(
+      eq(forwardGroups.groupMode, "chain"),
+      eq(forwardGroupMembers.memberType, "host"),
+      inArray(forwardGroupMembers.hostId, ids),
+      eq(forwardGroupMembers.isEnabled, true),
+    ));
+  const chainGroupIds = normalizedRuleIds((chainGroupRows as any[]).map((row) => row.groupId));
+  const [portRows, chainRules, chainMembers, tunnelRows] = await Promise.all([
+    // A port-forward splitter listens on the rule's own entry host. Every
+    // port-forward resource has members, matching the former member join.
+    db.select({ ruleId: forwardRules.id, hostId: forwardRules.hostId, port: forwardRules.sniSplitterPort })
+      .from(forwardRules)
+      .innerJoin(forwardGroups, eq(forwardRules.forwardGroupId, forwardGroups.id))
+      .where(and(...live, eq(forwardGroups.groupMode, "port"), inArray(forwardRules.hostId, ids),
+        sql`EXISTS (SELECT 1 FROM ${forwardGroupMembers} WHERE ${forwardGroupMembers.groupId} = ${forwardGroups.id})`)),
+    chainGroupIds.length ? db.select({ ruleId: forwardRules.id, groupId: forwardRules.forwardGroupId, port: forwardRules.sniSplitterPort })
+      .from(forwardRules)
+      .where(and(...live, inArray(forwardRules.forwardGroupId, chainGroupIds))) : Promise.resolve([]),
+    chainGroupIds.length ? db.select({ id: forwardGroupMembers.id, groupId: forwardGroupMembers.groupId, hostId: forwardGroupMembers.hostId, priority: forwardGroupMembers.priority })
+      .from(forwardGroupMembers)
+      .where(and(inArray(forwardGroupMembers.groupId, chainGroupIds), eq(forwardGroupMembers.memberType, "host"), eq(forwardGroupMembers.isEnabled, true))) : Promise.resolve([]),
+    db.select({ ruleId: forwardRules.id, hostId: tunnels.exitHostId, port: forwardRules.sniSplitterPort })
+      .from(forwardRules)
+      .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
+      .where(and(...live, inArray(tunnels.exitHostId, ids), sql`${forwardRules.tunnelId} IS NOT NULL`,
+        sql`TRIM(COALESCE(${forwardRules.sni}, '')) <> ''`)),
+  ]);
   const exitHostByGroup = new Map<number, { hostId: number; priority: number; memberId: number }>();
-  for (const row of rows as any[]) {
-    const groupMode = String(row.groupMode || "");
-    if (groupMode !== "chain" && groupMode !== "port") continue;
-    if (String(row.memberType || "") !== "host" || !databaseBool(row.memberEnabled)) continue;
+  for (const row of chainMembers as any[]) {
     const groupId = Number(row.groupId || 0);
-    const memberHostId = Number(row.memberHostId || 0);
-    if (!groupId || !memberHostId) continue;
-    const priority = Number(row.memberPriority || 0);
-    const memberId = Number(row.memberId || 0);
+    const hostId = Number(row.hostId || 0);
+    if (!groupId || !hostId) continue;
+    const priority = Number(row.priority || 0);
+    const memberId = Number(row.id || 0);
     const current = exitHostByGroup.get(groupId);
     if (!current || priority > current.priority || (priority === current.priority && memberId > current.memberId)) {
-      exitHostByGroup.set(groupId, { hostId: memberHostId, priority, memberId });
+      exitHostByGroup.set(groupId, { hostId, priority, memberId });
     }
   }
+  const rows: SniSplitterPortRow[] = [];
+  const push = (ruleId: unknown, hostId: unknown, port: unknown) => {
+    const listenPort = validListenPort(port);
+    if (listenPort) rows.push({ ruleId: Number(ruleId), hostId: Number(hostId), port: listenPort });
+  };
+  for (const row of portRows as any[]) push(row.ruleId, row.hostId, row.port);
+  for (const row of chainRules as any[]) {
+    const exitHost = exitHostByGroup.get(Number(row.groupId || 0));
+    if (exitHost) push(row.ruleId, exitHost.hostId, row.port);
+  }
+  for (const row of tunnelRows as any[]) push(row.ruleId, row.hostId, row.port);
+  return rows;
+}
 
-  const used = new Set<number>();
-  for (const row of rows as any[]) {
-    const groupMode = String(row.groupMode || "");
-    if (groupMode === "port") {
-      if (Number(row.ruleHostId) === Number(hostId)) used.add(Number(row.port));
-      continue;
-    }
-    if (groupMode !== "chain") continue;
-    const groupId = Number(row.groupId || 0);
-    const exitHost = exitHostByGroup.get(groupId);
-    if (!exitHost || exitHost.hostId !== Number(hostId)) continue;
-    const port = Number(row.port || 0);
-    if (Number.isInteger(port) && port >= 1 && port <= 65535) used.add(port);
-  }
-  const tunnelConds: any[] = [
-    eq(tunnels.exitHostId, hostId),
+async function getUsedSniSplitterPortsOnHost(hostId: number, excludeRuleIds: number[] = []) {
+  const excluded = new Set(normalizedRuleIds(excludeRuleIds));
+  return new Set((await loadSniSplitterPortRows([hostId]))
+    .filter((row) => row.hostId === Number(hostId) && !excluded.has(row.ruleId))
+    .map((row) => row.port));
+}
+
+/** Everything that can hold a listen port on the given hosts and ports. */
+export type HostPortUsageSnapshot = {
+  hostIds: Set<number>;
+  ports: Set<number>;
+  rules: Array<{ id: number; hostId: number; port: number }>;
+  splitters: SniSplitterPortRow[];
+  reverseListeners: Array<{ id: number; hostId: number; port: number }>;
+  primaryExits: Array<{ ruleId: number; hostId: number; port: number }>;
+  mappedExits: Array<{ ruleId: number; hostId: number; port: number }>;
+  listeners: Array<{ kind: TunnelListenerResourceKind; id: number; tunnelId: number; hostId: number; listenPort: number; mimicPort: number }>;
+};
+
+export type HostPortUsageCheck = {
+  excludeRuleIds?: number[];
+  excludeTunnelId?: number;
+  excludeRuleExitPorts?: boolean;
+  allowTunnelListener?: TunnelListenerExemptionInput;
+};
+
+/** Reads port usage for many (host, port) pairs at once; see hostPortUsedIn(). */
+export async function loadHostPortUsage(hostIds: number[], ports: number[]): Promise<HostPortUsageSnapshot> {
+  const hosts = normalizedRuleIds(hostIds);
+  const portList = normalizedRuleIds(ports);
+  const empty: HostPortUsageSnapshot = {
+    hostIds: new Set(hosts), ports: new Set(portList), rules: [], splitters: [], reverseListeners: [], primaryExits: [], mappedExits: [], listeners: [],
+  };
+  const db = await getDb();
+  if (!db || hosts.length === 0 || portList.length === 0) return empty;
+  const liveRule = [
     eq(forwardRules.isForwardGroupTemplate, false),
     eq(forwardRules.isEnabled, true),
     eq(forwardRules.pendingDelete, false),
-    sql`${forwardRules.tunnelId} IS NOT NULL`,
-    sql`TRIM(COALESCE(${forwardRules.sni}, '')) <> ''`,
-    sql`${forwardRules.sniSplitterPort} IS NOT NULL`,
-    sql`${forwardRules.sniSplitterPort} > 0`,
   ];
-  if (excludedIds.length > 0) {
-    tunnelConds.push(sql`${forwardRules.id} NOT IN (${sql.join(excludedIds.map((id) => sql`${id}`), sql`, `)})`);
+  const exitModes = notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]);
+  const listenerOn = (listen: any, mimic: any) => or(inArray(listen, portList), inArray(mimic, portList));
+  const [rules, splitters, reverseListeners, primaryExits, mappedExits, primaryListeners, extraListeners, hopListeners] = await Promise.all([
+    db.select({ id: forwardRules.id, hostId: forwardRules.hostId, port: forwardRules.sourcePort }).from(forwardRules)
+      .where(and(...liveRule, inArray(forwardRules.hostId, hosts), inArray(forwardRules.sourcePort, portList))),
+    loadSniSplitterPortRows(hosts, portList),
+    db.select({ id: tunnels.id, hostId: tunnels.entryHostId, port: tunnels.reverseListenPort }).from(tunnels)
+      .where(and(inArray(tunnels.entryHostId, hosts), inArray(tunnels.reverseListenPort, portList), eq(tunnels.connectionDirection, "reverse"))),
+    db.select({ ruleId: forwardRules.id, hostId: tunnels.exitHostId, port: forwardRules.tunnelExitPort }).from(forwardRules)
+      .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
+      .where(and(...liveRule, inArray(tunnels.exitHostId, hosts), exitModes, inArray(forwardRules.tunnelExitPort, portList))),
+    db.select({ ruleId: forwardRuleTunnelExits.ruleId, hostId: forwardRuleTunnelExits.exitHostId, port: forwardRuleTunnelExits.tunnelExitPort })
+      .from(forwardRuleTunnelExits)
+      .innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id))
+      .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
+      .where(and(inArray(forwardRuleTunnelExits.exitHostId, hosts), exitModes, inArray(forwardRuleTunnelExits.tunnelExitPort, portList))),
+    db.select({ id: tunnels.id, tunnelId: tunnels.id, hostId: tunnels.exitHostId, listenPort: tunnels.listenPort, mimicPort: tunnels.mimicPort }).from(tunnels)
+      .where(and(inArray(tunnels.exitHostId, hosts), listenerOn(tunnels.listenPort, tunnels.mimicPort))),
+    db.select({ id: tunnelExitNodes.id, tunnelId: tunnelExitNodes.tunnelId, hostId: tunnelExitNodes.hostId, listenPort: tunnelExitNodes.listenPort, mimicPort: tunnelExitNodes.mimicPort }).from(tunnelExitNodes)
+      .where(and(inArray(tunnelExitNodes.hostId, hosts), listenerOn(tunnelExitNodes.listenPort, tunnelExitNodes.mimicPort))),
+    db.select({ id: tunnelHops.id, tunnelId: tunnelHops.tunnelId, hostId: tunnelHops.hostId, listenPort: tunnelHops.listenPort, mimicPort: tunnelHops.mimicPort }).from(tunnelHops)
+      .where(and(inArray(tunnelHops.hostId, hosts), listenerOn(tunnelHops.listenPort, tunnelHops.mimicPort))),
+  ]);
+  const numbers = <T extends Record<string, unknown>>(rows: T[]) => rows.map((row) => Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [key, Number(value || 0)])) as any);
+  const listener = (kind: TunnelListenerResourceKind) => (row: any) => ({ kind, ...numbers([row])[0] });
+  return {
+    ...empty,
+    rules: numbers(rules as any[]),
+    splitters,
+    reverseListeners: numbers(reverseListeners as any[]),
+    primaryExits: numbers(primaryExits as any[]),
+    mappedExits: numbers(mappedExits as any[]),
+    listeners: [
+      ...(primaryListeners as any[]).map(listener("primary")),
+      ...(extraListeners as any[]).map(listener("extra")),
+      ...(hopListeners as any[]).map(listener("hop")),
+    ],
+  };
+}
+
+/** Whether `port` on `hostId` is taken, judged from a snapshot covering that pair. */
+export function hostPortUsedIn(snapshot: HostPortUsageSnapshot, hostId: number, port: number, check: HostPortUsageCheck = {}): boolean {
+  const host = Number(hostId);
+  const sourcePort = Number(port);
+  if (!snapshot.hostIds.has(host) || !snapshot.ports.has(sourcePort)) {
+    throw new Error(`port usage snapshot does not cover host ${host} port ${sourcePort}`);
   }
-  const tunnelRows = await db.select({ port: forwardRules.sniSplitterPort })
-    .from(forwardRules)
-    .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
-    .where(and(...tunnelConds));
-  for (const row of tunnelRows as any[]) {
-    const port = Number(row.port || 0);
-    if (Number.isInteger(port) && port >= 1 && port <= 65535) used.add(port);
-  }
-  return used;
+  const excluded = new Set(normalizedRuleIds(check.excludeRuleIds || []));
+  const excludeRuleExitPorts = check.excludeRuleExitPorts ?? true;
+  const excludedTunnelId = Number(check.excludeTunnelId || 0);
+  const exemptions = check.allowTunnelListener === undefined
+    ? undefined
+    : normalizeTunnelListenerExemptions(check.allowTunnelListener);
+  const at = (row: { hostId: number; port: number }) => row.hostId === host && row.port === sourcePort;
+  if (snapshot.rules.some((row) => at(row) && !excluded.has(row.id))) return true;
+  if (snapshot.splitters.some((row) => at(row) && !excluded.has(row.ruleId))) return true;
+  if (snapshot.reverseListeners.some((row) => at(row) && row.id !== excludedTunnelId)) return true;
+  const exitTaken = (row: { ruleId: number; hostId: number; port: number }) => at(row) && !(excludeRuleExitPorts && excluded.has(row.ruleId));
+  if (snapshot.primaryExits.some(exitTaken) || snapshot.mappedExits.some(exitTaken)) return true;
+  return snapshot.listeners.some((row) => {
+    if (row.hostId !== host || (row.listenPort !== sourcePort && row.mimicPort !== sourcePort)) return false;
+    if (exemptions !== undefined) {
+      // Primary rows are identified by the tunnel itself; extra/hop rows by their own id.
+      return !exemptions.some((exemption) => (
+        (exemption.kind || "primary") === row.kind
+        && row.tunnelId === Number(exemption.tunnelId)
+        && (!exemption.resourceId || row.id === Number(exemption.resourceId))
+        && row.listenPort === Number(exemption.port)
+        && row.listenPort === sourcePort
+      ));
+    }
+    // Without a precise exemption, preserve the legacy excludeTunnelId
+    // behaviour used by mimic reconciliation (all rows in the current tunnel
+    // are self-owned).
+    return !(excludedTunnelId > 0 && row.tunnelId === excludedTunnelId);
+  });
 }
 
 export async function getUsedPortsOnHost(
@@ -2230,125 +2359,19 @@ export async function isPortUsedOnHost(
   hostId: number,
   sourcePort: number,
   excludeRuleId?: number | number[],
-  protocol?: unknown,
+  _protocol?: unknown,
   excludeTunnelId?: number,
   excludeRuleExitPorts = true,
   allowTunnelListener?: TunnelListenerExemptionInput,
 ): Promise<boolean> {
-  const db = await getDb();
-  if (!db) return false;
-  const excludedIds = Array.from(new Set(
-    (Array.isArray(excludeRuleId) ? excludeRuleId : [excludeRuleId])
-      .map((id) => Number(id || 0))
-      .filter((id) => Number.isInteger(id) && id > 0),
-  ));
-  const excludedTunnelId = Number(excludeTunnelId || 0);
-  const listenerExemptions = allowTunnelListener === undefined
-    ? undefined
-    : normalizeTunnelListenerExemptions(allowTunnelListener);
-  const conds: any[] = [
-    eq(forwardRules.hostId, hostId),
-    eq(forwardRules.sourcePort, sourcePort),
-    eq(forwardRules.isForwardGroupTemplate, false),
-    eq(forwardRules.isEnabled, true),
-    eq(forwardRules.pendingDelete, false),
-  ];
-  const protocolCond = protocolConflictCondition(protocol);
-  if (protocolCond) conds.push(protocolCond);
-  if (excludedIds.length > 0) {
-    conds.push(sql`${forwardRules.id} NOT IN (${sql.join(excludedIds.map((id) => sql`${id}`), sql`, `)})`);
-  }
-  const r = await db.select({ count: sqlCountAll() }).from(forwardRules).where(and(...conds));
-  if ((Number(r[0]?.count) || 0) > 0) return true;
-  const splitterPorts = await getUsedSniSplitterPortsOnHost(hostId, excludedIds);
-  if (splitterPorts.has(Number(sourcePort))) return true;
-  const reverseListeners = await db.select({ id: tunnels.id }).from(tunnels).where(and(
-    eq(tunnels.entryHostId, hostId), eq(tunnels.reverseListenPort, sourcePort), eq(tunnels.connectionDirection, "reverse"),
-  ));
-  if (reverseListeners.some((row: any) => Number(row.id) !== excludedTunnelId)) return true;
-  const primaryExitConds: any[] = [
-    eq(tunnels.exitHostId, hostId),
-    notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]),
-    eq(forwardRules.tunnelExitPort, sourcePort),
-    eq(forwardRules.isForwardGroupTemplate, false),
-    eq(forwardRules.isEnabled, true),
-    eq(forwardRules.pendingDelete, false),
-  ];
-  if (excludeRuleExitPorts && excludedIds.length > 0) {
-    primaryExitConds.push(sql`${forwardRules.id} NOT IN (${sql.join(excludedIds.map((id) => sql`${id}`), sql`, `)})`);
-  }
-  if (protocolCond) primaryExitConds.push(protocolCond);
-  const primaryExitRows = await db.select({ count: sqlCountAll() })
-    .from(forwardRules)
-    .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
-    .where(and(...primaryExitConds));
-  if ((Number(primaryExitRows[0]?.count) || 0) > 0) return true;
-  const exitConds: any[] = [
-    eq(forwardRuleTunnelExits.exitHostId, hostId),
-    notInArray(tunnels.mode, ["forwardx", ...SHARED_GOST_LISTENER_MODES]),
-    eq(forwardRuleTunnelExits.tunnelExitPort, sourcePort),
-  ];
-  if (excludeRuleExitPorts && excludedIds.length > 0) {
-    exitConds.push(sql`${forwardRuleTunnelExits.ruleId} NOT IN (${sql.join(excludedIds.map((id) => sql`${id}`), sql`, `)})`);
-  }
-  if (protocolCond) exitConds.push(protocolCond);
-  const exitRows = await db.select({ count: sqlCountAll() })
-    .from(forwardRuleTunnelExits)
-    .innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id))
-    .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
-    .where(and(...exitConds));
-  if ((Number(exitRows[0]?.count) || 0) > 0) return true;
-  const tunnelRows = await db.select({ id: tunnels.id, listenPort: tunnels.listenPort, mimicPort: tunnels.mimicPort }).from(tunnels).where(and(
-    eq(tunnels.exitHostId, hostId),
-    sql`(${tunnels.listenPort} = ${sourcePort} OR ${tunnels.mimicPort} = ${sourcePort})`,
-  ));
-  if (tunnelRows.some((row: any) => {
-    const sameTunnel = excludedTunnelId > 0 && Number(row.id) === excludedTunnelId;
-    const sameListener = listenerExemptions?.some((exemption) => (
-      exemption.kind === "primary"
-      && Number(row.id) === Number(exemption.tunnelId)
-      && (!exemption.resourceId || Number(row.id) === Number(exemption.resourceId))
-      && Number(row.listenPort) === Number(exemption.port)
-      && Number(row.listenPort) === Number(sourcePort)
-    ));
-    if (listenerExemptions !== undefined) return !sameListener;
-    // Without a precise exemption, preserve the legacy excludeTunnelId
-    // behaviour used by mimic reconciliation (all rows in the current tunnel
-    // are self-owned). Callers reserving a listener should pass an exemption
-    // so that extra/hop rows are not accidentally ignored.
-    return !sameTunnel;
-  })) return true;
-  const extraRows = await db.select({ id: tunnelExitNodes.id, tunnelId: tunnelExitNodes.tunnelId, listenPort: tunnelExitNodes.listenPort, mimicPort: tunnelExitNodes.mimicPort }).from(tunnelExitNodes).where(and(
-    eq(tunnelExitNodes.hostId, hostId),
-    sql`(${tunnelExitNodes.listenPort} = ${sourcePort} OR ${tunnelExitNodes.mimicPort} = ${sourcePort})`,
-  ));
-  if (extraRows.some((row: any) => {
-    const sameTunnel = excludedTunnelId > 0 && Number(row.tunnelId) === excludedTunnelId;
-    const sameListener = listenerExemptions?.some((exemption) => (
-      exemption.kind === "extra"
-      && Number(row.tunnelId) === Number(exemption.tunnelId)
-      && (!exemption.resourceId || Number(row.id) === Number(exemption.resourceId))
-      && Number(row.listenPort) === Number(exemption.port)
-      && Number(row.listenPort) === Number(sourcePort)
-    ));
-    if (listenerExemptions !== undefined) return !sameListener;
-    return !sameTunnel;
-  })) return true;
-  const hopRows = await db.select({ id: tunnelHops.id, tunnelId: tunnelHops.tunnelId, listenPort: tunnelHops.listenPort, mimicPort: tunnelHops.mimicPort }).from(tunnelHops).where(and(
-    eq(tunnelHops.hostId, hostId),
-    sql`(${tunnelHops.listenPort} = ${sourcePort} OR ${tunnelHops.mimicPort} = ${sourcePort})`,
-  ));
-  return hopRows.some((row: any) => {
-    const sameTunnel = excludedTunnelId > 0 && Number(row.tunnelId) === excludedTunnelId;
-    const sameListener = listenerExemptions?.some((exemption) => (
-      exemption.kind === "hop"
-      && Number(row.tunnelId) === Number(exemption.tunnelId)
-      && (!exemption.resourceId || Number(row.id) === Number(exemption.resourceId))
-      && Number(row.listenPort) === Number(exemption.port)
-      && Number(row.listenPort) === Number(sourcePort)
-    ));
-    if (listenerExemptions !== undefined) return !sameListener;
-    return !sameTunnel;
+  // Agent runtime state is keyed by listen port, so protocol never splits a port.
+  if (!(await getDb())) return false;
+  const snapshot = await loadHostPortUsage([hostId], [sourcePort]);
+  return hostPortUsedIn(snapshot, hostId, sourcePort, {
+    excludeRuleIds: Array.isArray(excludeRuleId) ? excludeRuleId : [Number(excludeRuleId || 0)],
+    excludeTunnelId,
+    excludeRuleExitPorts,
+    allowTunnelListener,
   });
 }
 

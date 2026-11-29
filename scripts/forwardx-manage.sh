@@ -1,6 +1,10 @@
 #!/bin/bash
 # ForwardX Manager: host-side management for Agent/local/Docker panel.
 set -euo pipefail
+
+# A terminal is usable only if it can actually be opened: /dev/tty keeps its
+# permissions even without a controlling terminal (cron, systemd, cloud-init).
+tty_usable() { { : < /dev/tty > /dev/tty; } 2>/dev/null; }
 MANAGE_DIR="${FORWARDX_MANAGE_DIR:-/etc/forwardx/manage}"
 AGENT_CONFIG="${FORWARDX_AGENT_CONFIG:-/etc/forwardx/agent/config.json}"
 if [ ! -f "$AGENT_CONFIG" ] && [ -f /etc/forwardx-agent/config.json ]; then AGENT_CONFIG=/etc/forwardx-agent/config.json; fi
@@ -47,7 +51,7 @@ redacted_proxy() {
 }
 confirm() {
   local answer
-  [ -r /dev/tty ] && [ -w /dev/tty ] || die 'This action requires an interactive SSH terminal.'
+  tty_usable || die 'This action requires an interactive SSH terminal.'
   printf '%s [y/N] ' "$1" > /dev/tty
   IFS= read -r answer < /dev/tty || return 1
   case "$answer" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac

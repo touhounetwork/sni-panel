@@ -40,7 +40,7 @@ createRoot(document.getElementById('root')).render(<trpc.Provider client={client
 
 test("browser: personal groups keep cross-page selection and apply only the chosen rules", { skip: !fs.existsSync(chrome), timeout: 60_000 }, async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-groups-browser-"));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   process.env.DATABASE_TYPE = "sqlite";
   process.env.DATABASE_CONFIG_PATH = path.join(directory, "database.json");
   process.env.SQLITE_PATH = path.join(directory, "groups.db");
@@ -148,7 +148,21 @@ test("browser: personal groups keep cross-page selection and apply only the chos
     await until(`document.querySelector('#group-footer').textContent.includes('0 rules')`);
     assert.deepEqual((await caller.personalGroupItems({ personalGroupId: groupA.id, pageSize: 20 })).items.map((rule: any) => rule.id).sort((a: number, b: number) => a-b), [first, second].sort((a,b)=>a-b));
     await command("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-    await evaluate(`document.querySelector('button[role="combobox"]').click()`);
+    // Apply refreshes the list and shows a toast; opening the action menu while
+    // that re-render is still settling can close it again. Wait until the page
+    // is idle, then open it with the keyboard (a synthetic click after the
+    // viewport change may be ignored while the trigger remembers a touch pointer)
+    // and retry once if the menu did not stay open.
+    // The list re-renders after the mutation; wait for the apply button to
+    // settle disabled (nothing selected) and the action menu to be idle.
+    await until(`!!document.querySelector('button[role="combobox"]') && !document.querySelector('[role="listbox"]') && Array.from(document.querySelectorAll('#group-footer button')).every(b=>!b.textContent.includes('Apply') || b.disabled)`);
+    await delay(300);
+    const openActions = `(() => {const trigger=document.querySelector('button[role="combobox"]');trigger.focus();trigger.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));})()`;
+    const removeOption = `Array.from(document.querySelectorAll('[role="option"]')).some(el=>el.textContent.trim()==="Remove from groups")`;
+    for (let attempt = 0; attempt < 3 && !(await evaluate(removeOption)); attempt++) {
+      if (!(await evaluate(`!!document.querySelector('[role="listbox"]')`))) await evaluate(openActions);
+      for (let count = 0; count < 20 && !(await evaluate(removeOption)); count++) await delay(30);
+    }
     await clickText("Remove from groups");
     await until(`document.querySelectorAll('#group-fields input[type="checkbox"]').length===2`);
     await selectFirst();
@@ -159,5 +173,9 @@ test("browser: personal groups keep cross-page selection and apply only the chos
   } finally {
     socket?.close(); browser.kill();
     await new Promise<void>(resolve => { if (browser.exitCode !== null) resolve(); else { browser.once("exit", () => resolve()); setTimeout(resolve, 3000).unref(); } });
+    // Chrome may still be writing its profile for a moment after exit; a racing
+    // recursive delete then fails or blocks the cleanup hook.
+    if (browser.exitCode === null) browser.kill("SIGKILL");
+    await delay(200);
   }
 });

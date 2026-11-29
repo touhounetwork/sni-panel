@@ -499,3 +499,221 @@ test("Agent release always builds the published FXP assets from Go", () => {
   assert.doesNotMatch(script, /arm64 forwardx-(agent|fxp|runtime)-linux-arm64/);
   assert.doesNotMatch(script, /FXP_IMPLEMENTATION|forwardx-fxp-rust|cargo|cross build/);
 });
+
+const shellForTests = () => ["bash", "C:/Program Files/Git/bin/bash.exe"].find(candidate =>
+  spawnSync(candidate, ["--version"], { encoding: "utf8", timeout: 5000 }).status === 0);
+const ownershipBlock = (script: string) => scriptSection(script, 'FORWARDX_OWNED_LIST="${FORWARDX_OWNED_LIST', "remove_service_by_name() {").trimEnd();
+
+test("Agent uninstall delegates cleanup to the Agent and never deletes other software's NAT", () => {
+  for (const script of [generateInstallScript("https://panel.example.com"), fs.readFileSync(path.join(process.cwd(), "scripts/install-agent.sh"), "utf8")]) {
+    const uninstall = scriptSection(script, "do_uninstall() {", "\n}\n");
+    const cleanup = uninstall.indexOf("-uninstall-cleanup");
+    const removeBinary = uninstall.indexOf('rm -f "$GO_AGENT_BIN"');
+    assert.ok(cleanup > 0 && removeBinary > cleanup, "the Agent cleans up before its binary is removed");
+    assert.match(uninstall, /uninstall_basic_cleanup/, "older Agents still get the basic cleanup");
+    assert.doesNotMatch(script, /-t nat -S (PRE|POST)ROUTING/, "no wholesale DNAT/MASQUERADE deletion");
+    const basic = scriptSection(script, "uninstall_basic_cleanup() {", "\n}\n");
+    for (const table of ["forwardx", "forwardx_traffic", "forwardx_connection_limits"]) assert.match(basic, new RegExp(`\\b${table}\\b`));
+    assert.match(basic, /99-forwardx-forwarding\.conf/);
+    assert.match(basic, /forwardx-mimic-repair/);
+    assert.match(uninstall, /\/run\/forwardx-agent \/opt\/forwardx-agent/);
+    assert.match(uninstall, /if \[ ! -s \/etc\/forwardx\/manage\/panel-kind \]; then/, "fwxm stays while a panel uses it");
+  }
+});
+
+test("old-Agent fallback removes only NAT and FORWARD rules matching recorded targets", t => {
+  const bash = shellForTests();
+  if (!bash) { t.skip("Bash unavailable for shell execution tests"); return; }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-uninstall-nat-"));
+  try {
+    const dir = directory.replace(/\\/g, "/");
+    fs.writeFileSync(path.join(directory, "target_443.info"), "203.0.113.5\n8443\ntcp\n");
+    fs.writeFileSync(path.join(directory, "target_53.info"), "2001:db8::1\n53\nudp\n");
+    fs.writeFileSync(path.join(directory, "target_99.info"), "bad;name\n1\ntcp\n");
+    for (const script of [generateInstallScript("https://panel.example.com"), fs.readFileSync(path.join(process.cwd(), "scripts/install-agent.sh"), "utf8")]) {
+      const helper = scriptSection(script, "uninstall_recorded_port_nat() {", "\n}\n") + "\n}\n";
+      const harness = `
+        STATE_DIR="${dir}"
+        log() { printf '%s\\n' "$*" >> "${dir}/calls"; }
+        iptables() { log "iptables $*"; [ ! -f "${dir}/once-$(printf '%s' "$*" | md5sum | cut -c1-8)" ] && touch "${dir}/once-$(printf '%s' "$*" | md5sum | cut -c1-8)"; }
+        ip6tables() { log "ip6tables $*"; return 1; }
+        ${helper.replaceAll("/var/lib/forwardx-agent", dir)}
+        uninstall_recorded_port_nat
+      `;
+      fs.rmSync(path.join(directory, "calls"), { force: true });
+      for (const name of fs.readdirSync(directory)) if (name.startsWith("once-")) fs.rmSync(path.join(directory, name));
+      const result: SpawnSyncReturns<string> = spawnSync(bash, ["-s"], { input: harness, encoding: "utf8", timeout: 10000 });
+      assert.equal(result.status, 0, result.stderr);
+      const calls = fs.readFileSync(path.join(directory, "calls"), "utf8").split("\n").filter(Boolean);
+      assert.ok(calls.includes("iptables -w 5 -t nat -D PREROUTING -p tcp --dport 443 -j DNAT --to-destination 203.0.113.5:8443"));
+      assert.ok(calls.includes("iptables -w 5 -t nat -D POSTROUTING -p tcp -d 203.0.113.5 --dport 8443 -j MASQUERADE"));
+      assert.ok(calls.includes("iptables -w 5 -D FORWARD -p tcp -s 203.0.113.5 --sport 8443 -m state --state ESTABLISHED,RELATED -j ACCEPT"));
+      assert.ok(calls.includes("ip6tables -w 5 -t nat -D PREROUTING -p udp --dport 53 -j DNAT --to-destination [2001:db8::1]:53"));
+      assert.ok(!calls.some(call => / -p udp .*203\.0\.113\.5/.test(call)), "a TCP-only record never touches UDP rules");
+      assert.ok(!calls.some(call => call.includes("bad")), "malformed records are skipped");
+      // Each matching rule is deleted until none is left, then the loop stops.
+      assert.equal(calls.filter(call => call.startsWith("iptables -w 5 -t nat -D PREROUTING")).length, 2);
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("installers record only packages a ForwardX run newly installs, sharing one window", t => {
+  const bash = shellForTests();
+  if (!bash) { t.skip("Bash unavailable for shell execution tests"); return; }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-pkg-track-"));
+  try {
+    const dir = directory.replace(/\\/g, "/");
+    const block = ownershipBlock(generateInstallScript("https://panel.example.com"));
+    const stub = `dpkg-query() { cat "${dir}/installed"; }\nexport -f dpkg-query 2>/dev/null || true\n`;
+    const run = (body: string, env: Record<string, string> = {}): SpawnSyncReturns<string> => spawnSync(bash, ["-s"], {
+      input: `${stub}FORWARDX_OWNED_LIST="${dir}/owned.list"\n${block}\n${body}`, encoding: "utf8", timeout: 10000,
+      env: { ...process.env, PATH: process.env.PATH!, ...env } });
+    fs.writeFileSync(path.join(directory, "installed"), "ii jq-old\nii curl-old\n");
+    const result = run(`
+      fwx_pkg_track_begin
+      printf 'ii jq\\nii libjq1\\nii curl\\nii linux-image-6.1.0-18-amd64\\nrc removed-pkg\\n' >> "${dir}/installed"
+      fwx_pkg_track_begin   # nested installers (Mimic) share the outer window
+      fwx_pkg_track_end
+      fwx_pkg_track_end
+    `);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(fs.readFileSync(path.join(directory, "owned.list"), "utf8").trim().split("\n"), ["pkg apt jq", "pkg apt libjq1"],
+      "pre-existing, protected, kernel and removed packages are never recorded");
+    // The discovery bootstrap's earlier snapshot becomes the installer's baseline.
+    fs.writeFileSync(path.join(directory, "seed"), "pkg apt curl-old\n");
+    fs.rmSync(path.join(directory, "owned.list"));
+    fs.writeFileSync(path.join(directory, "installed"), "ii curl-old\nii jq\n");
+    const seeded = run("fwx_pkg_track_begin\nfwx_pkg_track_end", { FORWARDX_PKG_SEED: `${dir}/seed` });
+    assert.equal(seeded.status, 0, seeded.stderr);
+    assert.equal(fs.readFileSync(path.join(directory, "owned.list"), "utf8").trim(), "pkg apt jq");
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("Mimic installer and discovery reuse the installer's ownership helpers verbatim", () => {
+  const generated = ownershipBlock(generateInstallScript("https://panel.example.com"));
+  const mimic = fs.readFileSync(path.join(process.cwd(), "scripts/install-mimic.sh"), "utf8");
+  assert.ok(mimic.includes(generated), "install-mimic.sh carries the same ownership block");
+  const snapshot = scriptSection(generated, "fwx_pkg_snapshot() {", "\n}\n");
+  const discovery = fs.readFileSync(path.join(process.cwd(), "scripts/agent-discovery.sh"), "utf8");
+  assert.ok(discovery.includes(snapshot), "agent-discovery.sh snapshots packages the same way");
+  assert.ok(discovery.indexOf("FORWARDX_PKG_SEED=") < discovery.indexOf("apt-get install -y jq"), "the seed is taken before jq is installed");
+  // Everything Mimic writes is claimed only when it did not exist before.
+  for (const claim of ["fwx_own_new_path file /usr/local/bin/mimic", 'fwx_own_new_path file "${unit_path}"', 'fwx_own_new_path file "${dropin_path}"',
+    'fwx_own_new_path file "$kmod_dir/mimic.ko"', "fwx_own_new_dkms"]) assert.ok(mimic.includes(claim), claim);
+  assert.match(mimic, /main\(\) \{\n  require_root\n[\s\S]{0,200}fwx_pkg_track_begin\n  trap fwx_pkg_track_end EXIT/);
+});
+
+test("realm and forwarding settings are claimed only when ForwardX creates them", t => {
+  const bash = shellForTests();
+  if (!bash) { t.skip("Bash unavailable for shell execution tests"); return; }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-own-realm-"));
+  try {
+    const dir = directory.replace(/\\/g, "/");
+    const script = generateInstallScript("https://panel.example.com");
+    const commit = scriptSection(script, "commit_realm_candidate() {", "\n}\n") + "\n}\n";
+    const persist = (scriptSection(script, "persist_forwarding_settings() {", "\n}\n") + "\n}\n")
+      .replaceAll("/etc/sysctl.d", `${dir}/sysctl.d`).replaceAll("/etc/sysctl.conf", `${dir}/sysctl.conf`);
+    const harness = `
+      FORWARDX_OWNED_LIST="${dir}/owned.list"
+      ${ownershipBlock(script)}
+      realm_binary_healthy() { return 0; }
+      ${commit}
+      ${persist}
+      REALM_PATH="${dir}/realm"
+      : > "${dir}/candidate1"; commit_realm_candidate "${dir}/candidate1"
+      : > "${dir}/candidate2"; commit_realm_candidate "${dir}/candidate2"
+      REALM_PATH="${dir}/user-realm"; : > "$REALM_PATH"
+      : > "${dir}/candidate3"; commit_realm_candidate "${dir}/candidate3"
+      mkdir -p "${dir}/sysctl.d"; printf 'net.ipv4.ip_forward=1\\n' > "${dir}/sysctl.conf"
+      persist_forwarding_settings; persist_forwarding_settings
+    `;
+    const result = spawnSync(bash, ["-s"], { input: harness, encoding: "utf8", timeout: 10000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(directory, "owned.list"), "utf8"), `file ${dir}/realm\n`,
+      "a realm ForwardX placed is claimed once; one already present is the user's");
+    assert.equal(fs.readFileSync(path.join(directory, "sysctl.d/99-forwardx-forwarding.conf"), "utf8"), "net.ipv6.conf.all.forwarding=1\n",
+      "only missing keys go to the ForwardX drop-in, and only once");
+    assert.equal(fs.readFileSync(path.join(directory, "sysctl.conf"), "utf8"), "net.ipv4.ip_forward=1\n", "sysctl.conf is never edited");
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("panel uninstall drops only the panel's fwxm metadata and the command once no Agent remains", t => {
+  const bash = shellForTests();
+  if (!bash) { t.skip("Bash unavailable for shell execution tests"); return; }
+  const read = (name: string) => fs.readFileSync(path.join(process.cwd(), "scripts", name), "utf8");
+  const local = scriptSection(read("install-panel-local.sh"), "unregister_panel_management() {", "\n}\n");
+  assert.equal(scriptSection(read("install-panel-docker.sh"), "unregister_panel_management() {", "\n}\n"), local, "both panel installers share one implementation");
+  assert.match(read("install-panel-local.sh"), /remove_service\n  unregister_panel_management/);
+  assert.match(read("install-panel-docker.sh"), /rm -rf "\$APP_DIR"\n  unregister_panel_management/, "a failed Docker volume removal keeps fwxm for the retry");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-fwxm-"));
+  try {
+    const root = directory.replace(/\\/g, "/");
+    const fn = (local + "\n}\n").replaceAll("/etc/forwardx", `${root}/etc/forwardx`).replaceAll("/usr/local/bin", `${root}/bin`);
+    const setup = (withAgent: boolean) => {
+      fs.rmSync(path.join(directory, "etc"), { recursive: true, force: true });
+      fs.mkdirSync(path.join(directory, "etc/forwardx/manage"), { recursive: true });
+      fs.mkdirSync(path.join(directory, "bin"), { recursive: true });
+      for (const name of ["panel-kind", "panel-dir", "panel-proxy", ".panel-proxy.ab12", "install-panel-docker.sh", "agent-proxy.sh", "install-agent.sh", "forwardx-manage.sh"]) {
+        fs.writeFileSync(path.join(directory, "etc/forwardx/manage", name), "x");
+      }
+      fs.writeFileSync(path.join(directory, "bin/fwxm"), "x");
+      if (withAgent) { fs.mkdirSync(path.join(directory, "etc/forwardx/agent")); fs.writeFileSync(path.join(directory, "etc/forwardx/agent/config.json"), "{}"); }
+    };
+    const run = () => { const r = spawnSync(bash, ["-euo", "pipefail", "-s"], { input: `${fn}\nunregister_panel_management\n`, encoding: "utf8", timeout: 10000 }); assert.equal(r.status, 0, r.stderr); };
+    setup(true); run();
+    assert.deepEqual(fs.readdirSync(path.join(directory, "etc/forwardx/manage")).sort(), ["agent-proxy.sh", "forwardx-manage.sh", "install-agent.sh"]);
+    assert.ok(fs.existsSync(path.join(directory, "bin/fwxm")), "fwxm stays for the Agent");
+    setup(false); run();
+    assert.equal(fs.existsSync(path.join(directory, "etc/forwardx")), false, "nothing of ForwardX remains");
+    assert.equal(fs.existsSync(path.join(directory, "bin/fwxm")), false);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("Agent uninstall asks which package groups to keep before stopping anything", t => {
+  const local = fs.readFileSync(path.join(process.cwd(), "scripts/install-agent.sh"), "utf8");
+  const generated = generateInstallScript("https://panel.example.com");
+  const chooser = (script: string) => `${scriptSection(script, "choose_kept_package_groups() {", "\n}\n")}\n}`;
+  assert.equal(chooser(generated), chooser(local), "both uninstallers ask the same way");
+  for (const script of [generated, local]) {
+    const uninstall = scriptSection(script, "do_uninstall() {", "\n}\n");
+    const ask = uninstall.indexOf("choose_kept_package_groups");
+    assert.ok(ask > 0 && ask < uninstall.indexOf("remove_service_by_name"), "questions come before the service is stopped");
+    assert.match(uninstall, /-uninstall-cleanup \$\{KEEP_GROUPS:\+-uninstall-keep-package-groups="\$KEEP_GROUPS"\}/);
+  }
+  const bash = shellForTests();
+  const python = spawnSync("python3", ["--version"]).status === 0;
+  if (!bash || !python || process.platform === "win32") { t.skip("Bash/python pty unavailable"); return; }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "forwardx-uninstall-ask-"));
+  try {
+    const fake = path.join(directory, "forwardx-agent");
+    fs.writeFileSync(fake, `#!/bin/bash
+case "$1" in
+  -h) echo "  -uninstall-package-plan" ;;
+  -uninstall-package-plan) printf 'mimic\\tMimic 流量伪装\\tmimic-dkms\\nbuild\\t内核模块编译环境\\tdkms gcc-12\\ntools\\t转发与诊断工具\\tjq\\n' ;;
+esac\n`, { mode: 0o755 });
+    const harness = `GO_AGENT_BIN='${fake}'\n${chooser(local)}\nprintf 'KEPT=[%s]\\n' "$(choose_kept_package_groups)"`;
+    // No terminal: nothing is asked and nothing is kept (remove by default).
+    const detached = spawnSync("setsid", ["-w", bash, "-c", harness], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    assert.match(detached.stdout, /KEPT=\[\]/);
+    assert.doesNotMatch(detached.stdout, /\[Y\/n\]/);
+    // Terminal: Enter, "n", "N" -> keep build and tools.
+    const interactive = spawnSync("python3", ["-c", `
+import os, pty, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], [sys.argv[1], "-c", sys.argv[2]])
+answers, out, seen = [b"\\n", b"n\\n", b"N\\n"], b"", b""
+while True:
+    try: data = os.read(fd, 4096)
+    except OSError: break
+    if not data: break
+    out += data; seen += data
+    if seen.rstrip().endswith(b"[Y/n]") and answers:
+        os.write(fd, answers.pop(0)); seen = b""
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode())`, bash, harness], { encoding: "utf8", timeout: 20000 });
+    assert.equal((interactive.stdout.match(/\[Y\/n\]/g) || []).length, 3, interactive.stdout + interactive.stderr);
+    assert.match(interactive.stdout, /卸载内核模块编译环境（2 个：dkms gcc-12）？\[Y\/n\]/);
+    assert.match(interactive.stdout, /KEPT=\[build,tools\]/);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});

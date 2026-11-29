@@ -1,3 +1,4 @@
+import { refreshUserRuleAgents } from "./userRuleAgentRefresh";
 import { Router, Request, Response } from "express";
 import { observeProbeHealth, validateIpSwitchClaim } from "./hostProbeHealth";
 import { matchesUrlProbeReport } from "./urlProbe";
@@ -5,7 +6,7 @@ import { claimIpSwitchAgentTask, completeIpSwitchAgentTask } from "./agentIpSwit
 import * as db from "./db";
 import { sourceAnalyticsEnabled, parseSourceObservations, recordOperationsTraffic, recordOperationsSources } from "./repositories/operationsRepository";
 import { reconcileRuleLimits, recordRuleQuotaTraffic } from "./ruleLimits";
-import { isHostMetricsWatching, pushAgentRefresh } from "./agentEvents";
+import { isHostMetricsWatching } from "./agentEvents";
 import {
   isAgentForwardGroupLatencyResult,
   isAgentHostProbeServiceResult,
@@ -58,7 +59,6 @@ import {
 import { clearRuleLatencyQueryCaches } from "./ruleLatencyQueryCache";
 import { agentTcpingReportGate } from "./agentTcpingReportGate";
 import { selectAgentTrafficReportInterval } from "./agentHeartbeatGate";
-import { afterDatabaseCommit } from "./dbRuntime";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { probeCounterSnapshot, type ProbeCounterSnapshot } from "./repositories/probeCounterRepository";
 import { agentProbeCounterReportGate } from "./agentProbeCounterReportGate";
@@ -67,27 +67,6 @@ import { pendingSniRuntimeSession, sniRuntimeConfirmationBoundary } from "./sniR
 
 const VERBOSE_AGENT_REPORTS = /^(1|true|yes|on)$/i.test(String(process.env.FORWARDX_VERBOSE_AGENT_REPORTS || ""));
 
-async function refreshUserRuleAgents(userId: number, reason: string) {
-  const rules = await db.getForwardRulesForUserSync(userId);
-  const hostIds = new Set<number>();
-  const tunnelIds = new Set<number>();
-  for (const rule of rules as any[]) {
-    if (rule.hostId) hostIds.add(Number(rule.hostId));
-    if (rule.tunnelId) tunnelIds.add(Number(rule.tunnelId));
-  }
-  for (const tunnelId of tunnelIds) {
-    const tunnel = await db.getTunnelById(tunnelId);
-    if (!tunnel) continue;
-    await db.updateTunnel(tunnelId, { isRunning: false } as any);
-    hostIds.add(Number(tunnel.entryHostId));
-    hostIds.add(Number(tunnel.exitHostId));
-  }
-  await afterDatabaseCommit(() => {
-    for (const hostId of hostIds) {
-      if (hostId > 0) pushAgentRefresh(hostId, reason);
-    }
-  });
-}
 
 function cleanTunnelSeriesKey(value: unknown) {
   const key = String(value || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
@@ -311,20 +290,19 @@ function compactTrafficStats(value: unknown): AgentTrafficStat[] {
 }
 
 async function tunnelEntryHostIds(tunnel: any) {
-  const ids = new Set<number>();
-  const primary = Number(tunnel?.entryHostId || 0);
-  if (primary > 0) ids.add(primary);
-  const entryGroupId = Number(tunnel?.entryGroupId || 0);
-  if (entryGroupId > 0) {
-    const group = await db.getForwardGroupById(entryGroupId) as any;
-    if (group?.isEnabled && String(group.groupMode || "") === "entry") {
-      for (const member of group.members || []) {
-        const hostId = member?.isEnabled !== false && member?.memberType === "host" ? Number(member.hostId || 0) : 0;
-        if (hostId > 0) ids.add(hostId);
-      }
-    }
-  }
-  return ids;
+  return (await tunnelEntryHostIdsByTunnel([tunnel])).get(Number(tunnel?.id)) || new Set<number>();
+}
+
+/** Entry hosts of many tunnels: primary entry plus its enabled entry group's hosts. */
+async function tunnelEntryHostIdsByTunnel(tunnelList: any[]) {
+  const groupHosts = await db.getEnabledEntryGroupHostIds(tunnelList.map((tunnel) => Number(tunnel?.entryGroupId || 0)));
+  return new Map(tunnelList.map((tunnel) => {
+    const ids = new Set<number>();
+    const primary = Number(tunnel?.entryHostId || 0);
+    if (primary > 0) ids.add(primary);
+    for (const hostId of groupHosts.get(Number(tunnel?.entryGroupId || 0)) || []) ids.add(hostId);
+    return [Number(tunnel?.id), ids] as const;
+  }));
 }
 
 export function tunnelProbeTargetHostId(
@@ -914,12 +892,12 @@ agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
     const tunnelContexts = Array.from(tunnelContextsById.values());
     const tunnelIds = Array.from(tunnelContextsById.keys());
     const [entryHostIdPairs, tunnelExitNodes] = await Promise.all([
-      Promise.all(tunnelContexts.map(async (tunnel) => [Number(tunnel.id), await tunnelEntryHostIds(tunnel)] as const)),
+      tunnelEntryHostIdsByTunnel(tunnelContexts),
       tunnelIds.length > 0
         ? db.getTunnelExitNodesByTunnelIds(tunnelIds)
         : Promise.resolve([]),
     ]);
-    const entryHostsByTunnelId = new Map<number, Set<number>>(entryHostIdPairs);
+    const entryHostsByTunnelId: Map<number, Set<number>> = entryHostIdPairs;
     const extraExitHostsByTunnelId = new Map<number, Set<number>>();
     for (const node of tunnelExitNodes as any[]) {
       const tunnelId = Number(node?.tunnelId || 0);
@@ -1018,28 +996,42 @@ agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
     // not acknowledge the desired configuration; only runtime/status
     // reconciliation may mark a pending rule as running.
 
-    for (const { rule, ruleBytes, billingResource } of billingEntries) {
+    // Users are locked above and only this loop charges them, so the balance
+    // read once per user and updated from each charge stays current.
+    const billingBalances = new Map<number, number | null>();
+    const billingDisabledUsers = new Set<number>();
+    const billingInput = ({ rule, ruleBytes, billingResource }: typeof billingEntries[number]) => ({
+      userId: Number(rule.userId), ruleId: Number(rule.id), bytes: ruleBytes,
+      resourceType: billingResource.resourceType, resourceId: billingResource.resourceId,
+    });
+    const billingSession = billingEntries.length ? await db.openTrafficBillingSession(billingEntries.map(billingInput)) : null;
+    if (billingEntries.length) {
+      const billedUsers = await db.getUsersByIds(billingEntries.map((entry) => Number(entry.rule.userId)));
+      for (const user of billedUsers) billingBalances.set(Number(user.id), Number((user as any).balanceCents || 0));
+    }
+    for (const entry of billingEntries) {
+      const { rule, billingResource } = entry;
       strictTrafficAccounting = true;
-      const user = await db.getUserById(Number(rule.userId));
-      if (user && Number((user as any).balanceCents || 0) <= 0) {
+      const userId = Number(rule.userId);
+      if (billingDisabledUsers.has(userId)) continue;
+      const balance = billingBalances.has(userId) ? billingBalances.get(userId) : null;
+      if (balance !== null && balance !== undefined && balance <= 0) {
         console.warn(`[TrafficBilling] user=${rule.userId} balance unavailable, disabling rules`);
         await db.setUserForwardAccess(rule.userId, false, "traffic_billing_balance");
         await refreshUserRuleAgents(rule.userId, "traffic-billing-balance-unavailable");
+        billingDisabledUsers.add(userId);
         continue;
       }
-      const billed = await db.billTrafficUsage({
-        userId: Number(rule.userId),
-        ruleId: Number(rule.id),
-        bytes: ruleBytes,
-        resourceType: billingResource.resourceType,
-        resourceId: billingResource.resourceId,
-      });
+      const billed = await billingSession!.bill(billingInput(entry), billingResource.config);
+      if (billed) billingBalances.set(userId, Number(billed.balanceAfterCents));
       if (billed && billed.balanceAfterCents < 0) {
         console.warn(`[TrafficBilling] user=${rule.userId} balance negative, disabling rules`);
         await db.setUserForwardAccess(rule.userId, false, "traffic_billing_balance");
         await refreshUserRuleAgents(rule.userId, "traffic-billing-balance-negative");
+        billingDisabledUsers.add(userId);
       }
     }
+    await billingSession?.flush();
 
     // 累加用户已用流量
     const quotaUsers = await db.addUsersTrafficBatch(quotaTrafficByUser);
@@ -1205,14 +1197,29 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
       rows.push(report);
       tunnelResultsById.set(tunnelId, rows);
     }
+    // Topology for every reported tunnel in a few batched reads instead of
+    // three to seven per tunnel.
+    const reportedTunnelIds = Array.from(tunnelResultsById.keys());
+    const [reportedTunnels, reportedHops, reportedExitNodes] = reportedTunnelIds.length ? await Promise.all([
+      db.getTunnelsByIds(reportedTunnelIds),
+      db.getTunnelHopsByTunnelIds(reportedTunnelIds),
+      db.getTunnelExitNodesByTunnelIds(reportedTunnelIds),
+    ]) : [[], [], []];
+    const reportedTunnelById = new Map((reportedTunnels as any[]).map((tunnel) => [Number(tunnel.id), tunnel]));
+    const rowsByTunnel = (rows: any[]) => {
+      const map = new Map<number, any[]>();
+      for (const row of rows) map.set(Number(row.tunnelId), [...(map.get(Number(row.tunnelId)) || []), row]);
+      return map;
+    };
+    const reportedHopsByTunnel = rowsByTunnel(reportedHops as any[]);
+    const reportedExitNodesByTunnel = rowsByTunnel(reportedExitNodes as any[]);
+    const reportedEntryHosts = await tunnelEntryHostIdsByTunnel([...reportedTunnelById.values()]);
     await mapWithConcurrency(Array.from(tunnelResultsById.entries()), 12, async ([tunnelId, reports]) => withKeyedTaskLock(`tunnel-latency:${tunnelId}`, async () => {
-      const [tunnel, hops, exitNodes] = await Promise.all([
-        db.getTunnelById(tunnelId),
-        db.getTunnelHops(tunnelId),
-        db.getTunnelExitNodes(tunnelId),
-      ]) as [any, any[], any[]];
+      const tunnel = reportedTunnelById.get(tunnelId);
+      const hops = reportedHopsByTunnel.get(tunnelId) || [];
+      const exitNodes = reportedExitNodesByTunnel.get(tunnelId) || [];
       if (!tunnel) return;
-      const entryHostIds = await tunnelEntryHostIds(tunnel);
+      const entryHostIds = reportedEntryHosts.get(tunnelId) || new Set<number>();
       const topologyKey = tunnelProbeTopologyKey(tunnel, hops, exitNodes);
       const orderedEntryHostIds = Array.from(entryHostIds).sort((left, right) => left - right);
       const multiEntry = orderedEntryHostIds.length > 1;
@@ -1507,12 +1514,15 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
         ? await db.getForwardGroupChainProbes(groupId)
         : [];
       const topologyKey = forwardGroupProbeTopologyKey(groupId, chainProbes);
+      let sniTemplates: Promise<boolean> | undefined;
+      const groupHasSniTemplates = () => sniTemplates ??= db.getForwardGroupTemplateRules(groupId)
+        .then((rules: any[]) => rules.some((rule: any) => String(rule.sni || "").trim()));
       for (const report of reports) {
         if (String(report.probeType || "") === "china") {
           if (!acceptedGroupReports.has(report)) continue;
           if ((req as any).agentAuthVersion === "v2" && (pendingSniRuntimeSession(Number(host.id)) || (req as any).agentReportClockKnown === false)
             && group.groupType === "host" && String(group.groupMode || "failover") === "failover"
-            && (await db.getForwardGroupTemplateRules(groupId)).some((rule: any) => String(rule.sni || "").trim())) continue;
+            && await groupHasSniTemplates()) continue;
           const expected = chinaExpectedByKey.get(`${groupId}:${Number(report.memberId || 0)}`) as any;
           if (!expected) continue;
           if (report.targetIp && !sameProbeTarget(report.targetIp, expected.targetIp)) continue;

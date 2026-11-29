@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { reservePlanStock, releasePlanStock } from "./productStockRepository";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import {
   balanceTransactions, InsertBalanceTransaction,
   discountCodePlans,
@@ -21,8 +21,8 @@ import {
 import { executeRaw, getDatabaseKind, getDb, insertAndGetId, isDatabaseTransactionActive, nowDate, queryRaw, quoteDbIdentifier, rawAffectedRows, withDatabaseTransaction } from "../dbRuntime";
 import { getForwardRulesForUserSync, resetForwardRulesForUserSync } from "./forwardRuleRepository";
 import { getForwardGroupEntryPortRange } from "./forwardGroupRepository";
-import { getHostById } from "./hostRepository";
-import { getTunnelById, updateTunnel } from "./tunnelRepository";
+import { getHostsByIds } from "./hostRepository";
+import { getTunnelsByIds, setTunnelsNotRunning } from "./tunnelRepository";
 import { pruneMapEntries, setBoundedMapValue } from "../boundedCache";
 import {
   disableAllUserRules,
@@ -1663,21 +1663,27 @@ export async function expireUserSubscriptions() {
             isNotNull(userSubscriptions.expiresAt),
             sql`${userSubscriptions.expiresAt} <= ${nowSec}`,
           ));
-        const expiredSubscriptionIds: number[] = [];
-        for (const row of dueRows as any[]) {
-          const id = Number(row.id || 0);
-          if (id <= 0) continue;
+        // One guarded UPDATE for all due rows. The user row is locked, so every
+        // selected row normally matches; otherwise re-read which ones expired.
+        const dueIds = (dueRows as any[]).map((row) => Number(row.id || 0)).filter((id) => id > 0);
+        let expiredSubscriptionIds: number[] = [];
+        if (dueIds.length) {
+          const q = quoteDbIdentifier;
           const result = await executeRaw(
-            `UPDATE ${quoteDbIdentifier("user_subscriptions")}
-             SET ${quoteDbIdentifier("status")} = 'expired', ${quoteDbIdentifier("updatedAt")} = ?
-             WHERE ${quoteDbIdentifier("id")} = ?
-               AND ${quoteDbIdentifier("userId")} = ?
-               AND ${quoteDbIdentifier("status")} = 'active'
-               AND ${quoteDbIdentifier("expiresAt")} IS NOT NULL
-               AND ${quoteDbIdentifier("expiresAt")} <= ?`,
-            [nowSec, id, userId, nowSec],
+            `UPDATE ${q("user_subscriptions")}
+             SET ${q("status")} = 'expired', ${q("updatedAt")} = ?
+             WHERE ${q("id")} IN (${dueIds.map(() => "?").join(",")})
+               AND ${q("userId")} = ?
+               AND ${q("status")} = 'active'
+               AND ${q("expiresAt")} IS NOT NULL
+               AND ${q("expiresAt")} <= ?`,
+            [nowSec, ...dueIds, userId, nowSec],
           );
-          if (rawAffectedRows(result) > 0) expiredSubscriptionIds.push(id);
+          expiredSubscriptionIds = rawAffectedRows(result) === dueIds.length ? dueIds
+            : (await txDb.select({ id: userSubscriptions.id }).from(userSubscriptions).where(and(
+              inArray(userSubscriptions.id, dueIds), eq(userSubscriptions.status, "expired"),
+              sql`${userSubscriptions.updatedAt} = ${nowSec}`,
+            )) as any[]).map((row) => Number(row.id));
         }
 
         await expireDueTrafficAddons(userId);
@@ -1710,13 +1716,11 @@ export async function expireUserSubscriptions() {
         if (rule.hostId) hostIds.add(Number(rule.hostId));
         if (rule.tunnelId) tunnelIds.add(Number(rule.tunnelId));
       }
-      for (const tunnelId of tunnelIds) {
-        const tunnel = await getTunnelById(tunnelId);
-        if (tunnel) {
-          await updateTunnel(tunnelId, { isRunning: false } as any);
-          hostIds.add(Number(tunnel.entryHostId));
-          hostIds.add(Number(tunnel.exitHostId));
-        }
+      const tunnelRows = tunnelIds.size ? await getTunnelsByIds([...tunnelIds]) as any[] : [];
+      await setTunnelsNotRunning(tunnelRows.map((tunnel) => Number(tunnel.id)));
+      for (const tunnel of tunnelRows) {
+        hostIds.add(Number(tunnel.entryHostId));
+        hostIds.add(Number(tunnel.exitHostId));
       }
       for (const hostId of hostIds) {
         if (hostId > 0) pushAgentRefresh(hostId, "subscription-expired");
@@ -2313,12 +2317,52 @@ export async function settleSubscriptionTrafficCyclesForUser(userId: number, now
   return result.resetCount;
 }
 
+/**
+ * Users whose hourly pass would change something: a due cycle, a stored
+ * next reset that alignment would move, or an active add-on whose cycle end
+ * differs. The rest would only run no-op queries under their lock. Any user
+ * selected here is still processed from fresh rows inside that lock.
+ */
+async function usersNeedingTrafficCyclePass(rows: any[], now: Date) {
+  const db = await getDb();
+  const addonRows = db && rows.length ? await db.select({
+    subscriptionId: userTrafficAddons.subscriptionId,
+    expiresAt: userTrafficAddons.expiresAt,
+    cycleResetAt: userTrafficAddons.cycleResetAt,
+  }).from(userTrafficAddons).where(and(
+    eq(userTrafficAddons.status, "active"),
+    inArray(userTrafficAddons.subscriptionId, rows.map((row) => Number(row.id))),
+  )) : [];
+  const addonsBySubscription = new Map<number, any[]>();
+  for (const addon of addonRows as any[]) {
+    const id = Number(addon.subscriptionId);
+    addonsBySubscription.set(id, [...(addonsBySubscription.get(id) || []), addon]);
+  }
+  const needed = new Set<number>();
+  for (const row of rows) {
+    const userId = Number(row.userId || 0);
+    if (userId <= 0 || needed.has(userId)) continue;
+    const existingResetAt = validDate(row.nextTrafficResetAt);
+    if (existingResetAt && existingResetAt.getTime() <= now.getTime()) { needed.add(userId); continue; }
+    const expiresAt = validDate(row.expiresAt);
+    const nextTrafficResetAt = subscriptionTrafficLimit(row) > 0
+      ? row.trafficAutoReset
+        ? nextConfiguredSubscriptionTrafficReset(row, row, now, expiresAt)
+        : nextAnchoredSubscriptionTrafficReset(row.startedAt, now, expiresAt)
+      : null;
+    if (!sameEpochSecond(row.nextTrafficResetAt, nextTrafficResetAt)) { needed.add(userId); continue; }
+    const cycleEnd = nextTrafficResetAt || expiresAt;
+    if ((addonsBySubscription.get(Number(row.id)) || []).some((addon) => cycleEnd
+      ? !sameEpochSecond(addon.expiresAt, cycleEnd) || !sameEpochSecond(addon.cycleResetAt, cycleEnd)
+      : addon.expiresAt != null || addon.cycleResetAt != null)) needed.add(userId);
+  }
+  return [...needed];
+}
+
 export async function rechargeSubscriptionTrafficCycles() {
   const rows = await subscriptionCycleRows();
-  const userIds = Array.from(new Set((rows as any[])
-    .map((row) => Number(row.userId || 0))
-    .filter((userId) => userId > 0)));
   const now = nowDate();
+  const userIds = await usersNeedingTrafficCyclePass(rows as any[], now);
   let resetCount = 0;
   for (const userId of userIds) {
     const result = await withTrafficBillingUserLock(
@@ -2420,16 +2464,12 @@ export async function findAvailableSubscriptionPortBlock(portCount: number, host
   if (!Number.isInteger(portCount) || portCount < 0 || portCount > 65535) return null;
   const count = portCount;
   const ranges: Array<{ start: number; end: number }> = [];
-  for (const hostId of hostIds) {
-    const host = await getHostById(hostId);
-    if (!host) continue;
+  for (const host of hostIds.length ? await getHostsByIds(hostIds) : []) {
     const start = Number((host as any).portRangeStart || 10000);
     const end = Number((host as any).portRangeEnd || 65535);
     ranges.push({ start, end });
   }
-  for (const tunnelId of tunnelIds) {
-    const tunnel = await getTunnelById(tunnelId);
-    if (!tunnel) continue;
+  for (const tunnel of tunnelIds.length ? await getTunnelsByIds(tunnelIds) : []) {
     const start = Number((tunnel as any).portRangeStart || 10000);
     const end = Number((tunnel as any).portRangeEnd || 65535);
     ranges.push({ start, end });
@@ -3827,14 +3867,24 @@ export async function markPaymentOrderPaid(outTradeNo: string, data: { tradeNo?:
 }
 
 /** Return orders needing background maintenance without a recent-row limit. */
-export async function listPaymentOrdersForMaintenance(statuses: string[], limit = 1000) {
+/** Pending orders already past their expiry; indexed by (status, expiresAt). */
+export async function listExpiredPendingPaymentOrderIds(now: Date, limit = 10000) {
   const db = await getDb();
-  if (!db || statuses.length === 0) return [];
-  return db
-    .select()
-    .from(paymentOrders)
-    .where(inArray(paymentOrders.status, statuses as any))
-    .orderBy(sql`COALESCE(${paymentOrders.lastPaymentCheckAt}, 0)`, asc(paymentOrders.updatedAt))
+  if (!db) return [] as string[];
+  const rows = await db.select({ outTradeNo: paymentOrders.outTradeNo }).from(paymentOrders).where(and(
+    eq(paymentOrders.status, "pending"), isNotNull(paymentOrders.expiresAt), lte(paymentOrders.expiresAt, now),
+  )).orderBy(asc(paymentOrders.expiresAt)).limit(Math.max(1, Math.min(10000, limit)));
+  return (rows as any[]).map((row) => String(row.outTradeNo));
+}
+
+/** Paid orders awaiting finalization and processing orders stuck since before `staleBefore`. */
+export async function listPaymentOrdersNeedingRecovery(staleBefore: Date, limit = 1000) {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select({ outTradeNo: paymentOrders.outTradeNo, status: paymentOrders.status }).from(paymentOrders).where(or(
+    eq(paymentOrders.status, "paid"),
+    and(eq(paymentOrders.status, "processing"), lt(paymentOrders.updatedAt, staleBefore)),
+  )).orderBy(sql`COALESCE(${paymentOrders.lastPaymentCheckAt}, 0)`, asc(paymentOrders.updatedAt))
     .limit(Math.max(1, Math.min(10000, limit)));
 }
 

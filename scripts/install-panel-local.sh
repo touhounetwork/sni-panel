@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# A terminal is usable only if it can actually be opened: /dev/tty keeps its
+# permissions even without a controlling terminal (cron, systemd, cloud-init).
+tty_usable() { { : < /dev/tty > /dev/tty; } 2>/dev/null; }
+
 ACTION="install"
 APP_DIR="${FORWARDX_PANEL_DIR:-/opt/forwardx-panel}"
 SERVICE_NAME="${FORWARDX_SERVICE_NAME:-forwardx-panel}"
@@ -274,7 +278,7 @@ read_install_port() {
     default_port="9810"
   fi
 
-  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+  if ! tty_usable; then
     PORT="$default_port"
     echo "[INFO] Non-interactive environment, use default web port: $PORT"
     return
@@ -303,7 +307,7 @@ json_escape() {
 read_secret() {
   local prompt="$1"
   local value=""
-  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  if tty_usable; then
     printf "%s" "$prompt" > /dev/tty
     stty -echo < /dev/tty 2>/dev/null || true
     IFS= read -r value < /dev/tty || value=""
@@ -336,7 +340,7 @@ read_database_config() {
   if [ "$ACTION" != "install" ] || [ -f "$config_file" ]; then
     return
   fi
-  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+  if ! tty_usable; then
     echo "[INFO] Non-interactive environment, database can be selected on first panel visit."
     return
   fi
@@ -589,7 +593,7 @@ confirm_yes() {
   local prompt="$1"
   local answer=""
 
-  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  if tty_usable; then
     printf "%s" "$prompt" > /dev/tty
     IFS= read -r answer < /dev/tty || answer=""
   else
@@ -662,12 +666,157 @@ has_local_base_deps() {
     && { command -v xz >/dev/null 2>&1 || command -v unxz >/dev/null 2>&1; }
 }
 
+PANEL_OWNED_LIST="${PANEL_OWNED_LIST:-/var/lib/forwardx-panel/owned.list}"
+
+# >>> panel ownership helpers (identical in install-panel-local.sh and install-panel-docker.sh)
+# Ownership lists: "pkg <apt|rpm|apk|pacman> <name>", "file <path>", "dir <path>",
+# plus component-specific lines. Uninstall offers to remove only these.
+# Shared system tools are never claimed, even when an install added them.
+PANEL_PROTECTED_PKG_RE='^(ca-certificates|curl|openssl|tar|xz|xz-utils|gnupg|gnupg2|apt-transport-https|iproute2?|procps(-ng)?|systemd|openrc|coreutils|python3.*|iptables.*|nftables|linux-image.*|linux-modules.*|kernel.*)$'
+
+panel_own() { # list, entry words...
+  local list="$1"; shift
+  mkdir -p "${list%/*}" 2>/dev/null || return 0
+  grep -qxF "$*" "$list" 2>/dev/null || printf "%s\n" "$*" >> "$list" 2>/dev/null || true
+  return 0
+}
+
+panel_pkg_snapshot() {
+  if command -v dpkg-query >/dev/null 2>&1; then
+    dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1 ~ /^.i/ {print "pkg apt " $2}'
+  elif command -v rpm >/dev/null 2>&1; then
+    rpm -qa --qf 'pkg rpm %{NAME}\n' 2>/dev/null
+  elif command -v apk >/dev/null 2>&1; then
+    apk info 2>/dev/null | sed 's/^/pkg apk /'
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Qq 2>/dev/null | sed 's/^/pkg pacman /'
+  fi | LC_ALL=C sort -u || true
+}
+
+# Records packages present now but not in the snapshot file, then deletes it.
+panel_record_new_packages() { # snapshot-file, list
+  local before="$1" list="$2" after kind manager name
+  [ -f "$before" ] || return 0
+  after="$(mktemp /tmp/forwardx-panel-pkgs.XXXXXX 2>/dev/null || true)"
+  if [ -n "$after" ]; then
+    panel_pkg_snapshot > "$after" 2>/dev/null || true
+    while read -r kind manager name; do
+      printf "%s\n" "$name" | grep -qE "$PANEL_PROTECTED_PKG_RE" || panel_own "$list" "$kind" "$manager" "$name"
+    done < <(LC_ALL=C comm -13 "$before" "$after")
+    rm -f "$after"
+  fi
+  rm -f "$before"
+}
+
+panel_package_installed() {
+  case "$1" in
+    apt) [ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$2" 2>/dev/null | cut -c2)" = "i" ] ;;
+    rpm) rpm -q "$2" >/dev/null 2>&1 ;;
+    apk) apk info -e "$2" >/dev/null 2>&1 ;;
+    pacman) pacman -Q "$2" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Owned packages still installed, one "manager name" per line.
+panel_owned_packages() { # list
+  local kind manager name
+  [ -f "$1" ] || return 0
+  while read -r kind manager name; do
+    [ "$kind" = "pkg" ] && [ -n "$name" ] || continue
+    printf "%s\n" "$name" | grep -qE "$PANEL_PROTECTED_PKG_RE" && continue
+    if panel_package_installed "$manager" "$name" < /dev/null; then printf "%s %s\n" "$manager" "$name"; fi
+  done < "$1"
+  return 0
+}
+
+# Packages whose purge would take nothing outside the owned set. Each one is
+# tried on its own when the whole set would remove other software.
+panel_safe_purge_set() {
+  local manager="$1"; shift
+  local owned=" $* " name removed
+  panel_removes_only_owned() {
+    case "$manager" in
+      apt) removed="$(apt-get -s -q purge "$@" < /dev/null 2>/dev/null | sed -n 's/^\(Purg\|Remv\) \([^ :]*\).*/\2/p')" || return 1 ;;
+      rpm) rpm -e --test "$@" < /dev/null >/dev/null 2>&1 || return 1; removed="$*" ;;
+      *) removed="$*" ;;
+    esac
+    for name in $removed; do case "$owned" in *" $name "*) ;; *) return 1 ;; esac; done
+  }
+  if panel_removes_only_owned "$@"; then printf "%s\n" "$@"; return; fi
+  for name in "$@"; do if panel_removes_only_owned "$name"; then printf "%s\n" "$name"; fi; done
+  return 0
+}
+
+# Purges the given "manager name" lines, keeping any package whose removal
+# would take other software with it. Tools never read stdin: it may hold the
+# caller's list, and must not eat answers typed for later prompts.
+panel_purge_packages() { # lines
+  local manager names targets kept b
+  for manager in apt rpm apk pacman; do
+    names="$(printf "%s\n" "$1" | awk -v m="$manager" '$1 == m {print $2}' | tr '\n' ' ')"
+    [ -n "${names// /}" ] || continue
+    # shellcheck disable=SC2086
+    targets="$(panel_safe_purge_set "$manager" $names | tr '\n' ' ')"
+    kept=0
+    for b in $names; do case " $targets " in *" $b "*) ;; *) kept=$((kept + 1)) ;; esac; done
+    if [ -n "${targets// /}" ]; then
+      echo "[INFO] Removing packages installed by ForwardX ($manager): $targets"
+      # shellcheck disable=SC2086
+      case "$manager" in
+        apt) DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get purge -y -q $targets < /dev/null >/dev/null 2>&1 || echo "[WARN] Package removal did not complete" ;;
+        rpm) rpm -e $targets < /dev/null >/dev/null 2>&1 || echo "[WARN] Package removal did not complete" ;;
+        apk) apk del --purge $targets < /dev/null >/dev/null 2>&1 || echo "[WARN] Package removal did not complete" ;;
+        pacman) pacman -Rns --noconfirm $targets < /dev/null >/dev/null 2>&1 || for b in $targets; do pacman -Rns --noconfirm "$b" < /dev/null >/dev/null 2>&1 || true; done ;;
+      esac
+    fi
+    if [ "$kept" -gt 0 ]; then echo "[INFO] Kept $kept package(s) other software still depends on"; fi
+  done
+  return 0
+}
+
+# Removes recorded files/dirs, but only paths matching the caller's pattern:
+# a damaged list can never make uninstall delete anything else.
+panel_remove_owned_paths() { # list, allowed-path ERE
+  local kind path rest
+  [ -f "$1" ] || return 0
+  while read -r kind path rest; do
+    case "$kind" in file|dir) ;; *) continue ;; esac
+    printf "%s\n" "$path" | grep -qE "$2" || continue
+    [ -e "$path" ] || continue
+    rm -rf -- "$path" && echo "[INFO] Removed $path"
+  done < "$1"
+  return 0
+}
+
+# Asks one question; Enter takes the default. Without a usable terminal the
+# default applies silently. Returns 0 for yes.
+panel_ask() { # prompt, default (Y|N)
+  local answer="" hint="[Y/n]"
+  [ "$2" = "Y" ] || hint="[y/N]"
+  if tty_usable; then
+    printf "%s %s " "$1" "$hint" > /dev/tty
+    IFS= read -r answer < /dev/tty || answer=""
+  fi
+  case "${answer:-$2}" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+# <<< panel ownership helpers
+
+# NodeSource repository and key files its setup script may create.
+NODESOURCE_FILES="/etc/apt/sources.list.d/nodesource.list /etc/apt/sources.list.d/nodesource.sources /etc/apt/keyrings/nodesource.gpg /usr/share/keyrings/nodesource.gpg /etc/yum.repos.d/nodesource-nodejs.repo /etc/yum.repos.d/nodesource-nsolid.repo /etc/yum.repos.d/nodesource-el.repo /etc/yum.repos.d/nodesource-fc.repo"
+
 ensure_node_runtime() {
-  local major="0"
+  local major="0" before="" path=""
   major="$(node_major_version)"
   if [ "$major" -ge 22 ]; then
     return
   fi
+
+  # Record exactly what this install adds: new packages and NodeSource files.
+  before="$(mktemp /tmp/forwardx-panel-pkgs.XXXXXX 2>/dev/null || true)"
+  if [ -n "$before" ]; then panel_pkg_snapshot > "$before" 2>/dev/null || true; fi
+  local missing_files=""
+  for path in $NODESOURCE_FILES; do [ -e "$path" ] || missing_files="$missing_files $path"; done
 
   echo "[INFO] Installing Node.js 22+ ..."
   if command -v apt-get >/dev/null 2>&1; then
@@ -689,6 +838,9 @@ ensure_node_runtime() {
     echo "[ERROR] Unsupported package manager, please install Node.js 22+ manually"
     exit 1
   fi
+
+  for path in $missing_files; do if [ -e "$path" ]; then panel_own "$PANEL_OWNED_LIST" file "$path"; fi; done
+  panel_record_new_packages "$before" "$PANEL_OWNED_LIST"
 
   major="$(node_major_version)"
   if [ "$major" -lt 22 ]; then
@@ -717,12 +869,73 @@ install_deps() {
 
   ensure_node_runtime
 
-  if command -v corepack >/dev/null 2>&1; then
-    corepack enable >/dev/null 2>&1 || true
-    corepack prepare "pnpm@${PNPM_VERSION}" --activate >/dev/null 2>&1 || npm install -g "pnpm@${PNPM_VERSION}"
+  local had_pnpm="false"
+  command -v pnpm >/dev/null 2>&1 && had_pnpm="true"
+  if command -v corepack >/dev/null 2>&1 && corepack enable >/dev/null 2>&1 \
+    && corepack prepare "pnpm@${PNPM_VERSION}" --activate >/dev/null 2>&1; then
+    [ "$had_pnpm" = "true" ] || panel_own "$PANEL_OWNED_LIST" pnpm corepack
   else
     npm install -g "pnpm@${PNPM_VERSION}"
+    [ "$had_pnpm" = "true" ] || panel_own "$PANEL_OWNED_LIST" pnpm npm
   fi
+}
+
+# NodeSource files the uninstaller may delete, whatever the list says.
+NODESOURCE_PATH_RE='^(/etc/apt/sources\.list\.d/nodesource\.(list|sources)|/etc/apt/keyrings/nodesource\.gpg|/usr/share/keyrings/nodesource\.gpg|/etc/yum\.repos\.d/nodesource-[a-z]+\.repo)$'
+
+# Global npm packages besides npm/corepack/pnpm; the package manager cannot
+# see that they need Node.js, so Node.js is then kept.
+extra_global_npm_packages() {
+  command -v npm >/dev/null 2>&1 || return 0
+  npm ls -g --depth=0 --parseable < /dev/null 2>/dev/null | sed 1d | awk -F/ '{print $NF}' | grep -vxE 'npm|corepack|pnpm' | tr '\n' ' ' || true
+}
+
+# Asks which runtime components ForwardX installed to remove (Enter = yes).
+# Sets REMOVE_NODE / REMOVE_PNPM; nothing is removed here.
+choose_owned_runtime_removal() {
+  REMOVE_NODE="false"; REMOVE_PNPM="false"
+  [ -f "$PANEL_OWNED_LIST" ] || return 0
+  local packages names files="" kind path rest globals
+  packages="$(panel_owned_packages "$PANEL_OWNED_LIST")"
+  names="$(printf "%s\n" "$packages" | awk 'NF {print $2}' | tr '\n' ' ')"
+  while read -r kind path rest; do
+    if [ "$kind" = file ] && [ -e "$path" ] && printf "%s\n" "$path" | grep -qE "$NODESOURCE_PATH_RE"; then files="yes"; fi
+  done < "$PANEL_OWNED_LIST"
+  if [ -n "${names// /}" ] || [ -n "$files" ]; then
+    globals="$(extra_global_npm_packages)"
+    if [ -n "${globals// /}" ]; then
+      echo "[INFO] Node.js installed by ForwardX will be kept: global npm packages are installed (${globals% })"
+    elif panel_ask "Remove the Node.js runtime installed by ForwardX (${names:+packages: ${names% }}${names:+${files:+; }}${files:+NodeSource repository})?" Y; then
+      REMOVE_NODE="true"
+    fi
+  fi
+  if grep -q '^pnpm ' "$PANEL_OWNED_LIST" 2>/dev/null && panel_ask "Remove pnpm installed by ForwardX?" Y; then
+    REMOVE_PNPM="true"
+  fi
+}
+
+# Removes what choose_owned_runtime_removal selected, then the list itself.
+remove_owned_runtime() {
+  [ -f "$PANEL_OWNED_LIST" ] || return 0
+  local kind how rest
+  if [ "$REMOVE_PNPM" = "true" ]; then
+    while read -r kind how rest; do
+      [ "$kind" = "pnpm" ] || continue
+      if [ "$how" = "corepack" ] && command -v corepack >/dev/null 2>&1; then
+        corepack disable pnpm pnpx < /dev/null >/dev/null 2>&1 || true
+      elif [ "$how" = "npm" ] && command -v npm >/dev/null 2>&1; then
+        npm uninstall -g pnpm < /dev/null >/dev/null 2>&1 || true
+      fi
+      echo "[INFO] Removed pnpm installed by ForwardX"
+    done < "$PANEL_OWNED_LIST"
+  fi
+  if [ "$REMOVE_NODE" = "true" ]; then
+    panel_purge_packages "$(panel_owned_packages "$PANEL_OWNED_LIST")"
+    panel_remove_owned_paths "$PANEL_OWNED_LIST" "$NODESOURCE_PATH_RE"
+    if ! command -v node >/dev/null 2>&1; then rm -rf /root/.cache/node/corepack 2>/dev/null || true; fi
+  fi
+  rm -f "$PANEL_OWNED_LIST"
+  rmdir "${PANEL_OWNED_LIST%/*}" 2>/dev/null || true
 }
 
 download_panel_bundle() {
@@ -843,15 +1056,34 @@ upgrade_panel() {
   echo "[DONE] ForwardX panel upgraded to release v$release_version and restarted"
 }
 
+# fwxm is shared with an Agent on the same host: remove only the panel's part,
+# and the command itself once neither a panel nor an Agent remains.
+unregister_panel_management() {
+  local dir=/etc/forwardx/manage
+  rm -f "$dir/panel-kind" "$dir/panel-dir" "$dir/panel-service" "$dir/panel-container" "$dir/panel-project" "$dir/panel-proxy" \
+    "$dir/install-panel-local.sh" "$dir/install-panel-docker.sh" "$dir"/.panel-proxy.* || true
+  if [ ! -f /etc/forwardx/agent/config.json ] && [ ! -f /etc/forwardx-agent/config.json ]; then
+    rm -rf "$dir" || true
+    rm -f /usr/local/bin/fwxm /usr/local/bin/fwxm.new || true
+  fi
+  rmdir /etc/forwardx 2>/dev/null || true
+}
+
 uninstall_panel() {
   require_root
   if ! confirm_yes "Confirm uninstall ForwardX local panel and remove service files? [y/N] "; then
     echo "[INFO] Uninstall cancelled"
     return
   fi
-  remove_service
+  # Every question first; nothing is removed until all are answered.
+  local remove_dir="false"
+  choose_owned_runtime_removal
+  if confirm_yes "Remove panel directory $APP_DIR ? [y/N] "; then remove_dir="true"; fi
 
-  if confirm_yes "Remove panel directory $APP_DIR ? [y/N] "; then
+  remove_service
+  unregister_panel_management
+  remove_owned_runtime
+  if [ "$remove_dir" = "true" ]; then
     rm -rf "$APP_DIR"
     echo "[DONE] Removed $APP_DIR"
   else
@@ -875,7 +1107,7 @@ reset_admin_password() {
     echo "[ERROR] Panel environment file not found: $APP_DIR/.env"
     return 1
   fi
-  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+  if ! tty_usable; then
     echo "[ERROR] reset-admin requires an interactive SSH terminal."
     return 1
   fi

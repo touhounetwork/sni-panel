@@ -15,6 +15,11 @@ export const hostAvailabilityRecorder = new HostAvailabilityRecorder({
   async extend(key, endAt) {
     await executeRaw(`UPDATE ${q("host_availability_intervals")} SET ${q("endAt")} = ? WHERE ${q("observationKey")} = ?`, [endAt, key]);
   },
+  async extendMany(keys, endAt) {
+    if (keys.length === 0) return;
+    await executeRaw(`UPDATE ${q("host_availability_intervals")} SET ${q("endAt")} = ?
+      WHERE ${q("observationKey")} IN (${keys.map(() => "?").join(",")}) AND ${q("endAt")} < ?`, [endAt, ...keys, endAt]);
+  },
 });
 
 // Diagnostics must not change heartbeat, notifications, or forwarding success.
@@ -37,10 +42,18 @@ export async function checkpointHostAvailability() {
   const { HOST_ONLINE_TTL_MS } = await import("../hostHeartbeatPolicy");
   const { isPresenceCapableHostConfirmedOffline } = await import("../agentFastLiveness");
   hostAvailabilityRecorder.retain(new Set(rows.map((row) => Number(row.id))));
-  for (const row of rows) {
-    const online = !!Number(row.isOnline) && Number(row.lastHeartbeat) * 1000 >= at - HOST_ONLINE_TTL_MS
-      && !isPresenceCapableHostConfirmedOffline(row.id);
-    await recordHostAvailability(Number(row.id), online, at);
+  if (seamlessBackgroundPaused()) return;
+  const observations = rows.map((row) => ({
+    hostId: Number(row.id),
+    online: !!Number(row.isOnline) && Number(row.lastHeartbeat) * 1000 >= at - HOST_ONLINE_TTL_MS
+      && !isPresenceCapableHostConfirmedOffline(row.id),
+  }));
+  try { await hostAvailabilityRecorder.observeMany(observations, at); }
+  catch (error) {
+    if (Date.now() - lastErrorAt > 60_000) {
+      lastErrorAt = Date.now();
+      console.warn(`[HostAvailability] Checkpoint failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 }
 

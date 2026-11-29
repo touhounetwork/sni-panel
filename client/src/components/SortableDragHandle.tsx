@@ -163,6 +163,10 @@ export function useSortableReorder<T>({
     }),
     useSensor(KeyboardSensor, {
       coordinateGetter: sortableKeyboardCoordinates,
+      // The sensor computes the move right after it scrolls; a smooth scroll is
+      // still in progress then and the item lands short of a target that lies
+      // past the viewport edge (tall cards on narrow screens).
+      scrollBehavior: "instant",
     }),
   );
 
@@ -278,7 +282,13 @@ const restrictToVerticalAxis: Modifier = ({ transform }) => ({
   x: 0,
 });
 
-const restrictToContainerBounds: Modifier = ({ activeNodeRect, containerNodeRect, transform, windowRect }) => {
+const restrictToContainerBounds: Modifier = ({ activatorEvent, activeNodeRect, containerNodeRect, transform, windowRect }) => {
+  // Keyboard moves always land on a real sortable slot. When the target lies
+  // past the viewport the sensor scrolls the page first, and these rects mix
+  // pre- and post-scroll positions, which clamped the move short and dropped
+  // the item back in place (tall cards on narrow screens). Only pointer drags
+  // need to be kept inside the container.
+  if (typeof KeyboardEvent !== "undefined" && activatorEvent instanceof KeyboardEvent) return transform;
   const bounds = containerNodeRect || windowRect;
   if (!activeNodeRect || !bounds) return transform;
   const minX = bounds.left - activeNodeRect.left;

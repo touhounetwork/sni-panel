@@ -156,32 +156,77 @@ export async function validateForwardGroupSniMembers(groupId: number, members: A
   if (String(group?.groupType) !== "host" || enabledMembers.some(member => String(member.memberType) !== "host")) {
     throw new Error("SNI 分流仅支持主机型转发组");
   }
+  const hosts = enabledMembers.length > 0 ? await db.getHostsByIds(enabledMembers.map(member => Number(member.hostId))) as any[] : [];
+  const hostById = new Map(hosts.map(host => [Number(host.id), host]));
   for (const member of enabledMembers) {
     const hostId = Number(member.hostId);
-    const host = await db.getHostById(hostId);
+    const host = hostById.get(hostId);
     if (!host || !isSniEntryAgentVersionSupported(host.agentVersion)) {
       throw new Error(`入口 Agent「${host?.name || hostId}」（ID ${hostId}）需要 ${SNI_SPLITTER_MIN_AGENT_VERSION} 或更高版本，当前版本 ${host?.agentVersion || "未上报"}`);
     }
+    const policy = portPolicyFrom(host);
     for (const template of templates) {
-      const port = Number(template.sourcePort);
-      const sni = normalizeSniValue(template.sni);
-      const children = await db.getForwardGroupChildRulesForTemplate(Number(template.id)) as any[];
-      const ownIds = normalizePositiveIds([template.id, ...children.map(child => child.id)]);
-      const state = await db.getForwardGroupSniEntryPortState({ groupId, sourcePort: port, entryHostIds: [hostId], sni, excludeRuleIds: ownIds });
-      assertSniEntryPortCanUseSni(state, port, sni);
+      if (!isPortAllowedByPolicy(Number(template.sourcePort), policy)) throw new Error(`入口 ${host.name}：${portPolicyErrorMessage(policy, "入口端口")}`);
+    }
+  }
+  const memberHostIds = normalizePositiveIds(enabledMembers.map(member => Number(member.hostId)));
+  // An entrance already listening for a template passed these checks when its
+  // copy was created, and sync keeps an unchanged listener without re-checking
+  // occupancy. Only new or re-enabled entrances need the queries below.
+  const byPort = new Map<number, { ownIds: number[]; hostIds: Set<number> }>();
+  for (const template of templates) {
+    const port = Number(template.sourcePort);
+    const sni = normalizeSniValue(template.sni);
+    const children = await db.getForwardGroupChildRulesForTemplate(Number(template.id)) as any[];
+    const ownIds = normalizePositiveIds([template.id, ...children.map(child => child.id)]);
+    const live = new Set(children
+      .filter(child => dbBool(child.isEnabled) && !dbBool(child.pendingDelete) && Number(child.sourcePort) === port)
+      .map(child => Number(child.hostId)));
+    const pending = memberHostIds.filter(hostId => !live.has(hostId));
+    if (pending.length === 0) continue;
+    // Domain uniqueness is per template; one query covers every pending entrance.
+    const state = await db.getForwardGroupSniEntryPortState({ groupId, sourcePort: port, entryHostIds: pending, sni, excludeRuleIds: ownIds });
+    const duplicateReason = sniDomainDuplicateReason(state.duplicateRule, sni);
+    if (duplicateReason) throw new Error(duplicateReason);
+    const entry = byPort.get(port) || { ownIds: [], hostIds: new Set<number>() };
+    entry.ownIds.push(...ownIds);
+    for (const hostId of pending) entry.hostIds.add(hostId);
+    byPort.set(port, entry);
+  }
+  // Who else holds the port does not depend on the domain: check each pending
+  // entrance once per port. This group's own SNI rules share the port by design.
+  for (const [port, { ownIds, hostIds }] of byPort) {
+    const usage = await db.loadHostPortUsage([...hostIds], [port]);
+    for (const hostId of hostIds) {
+      const host = hostById.get(hostId);
+      const state = await db.getForwardGroupSniEntryPortState({ groupId, sourcePort: port, entryHostIds: [hostId], excludeRuleIds: ownIds });
+      if (state.plainRule) {
+        throw new Error(`入口端口 ${port} 已被普通转发规则 ${forwardRuleConflictLabel(state.plainRule)} 占用，无法创建 SNI 分流规则`);
+      }
       if (state.otherGroupSniRule && !state.shareableRuleIds.includes(Number(state.otherGroupSniRule.id))) throw new Error(`入口 ${host.name} 的端口 ${port} 已被其他资源的 SNI 规则占用`);
-      const policy = portPolicyFrom(host);
-      if (!isPortAllowedByPolicy(port, policy)) throw new Error(`入口 ${host.name}：${portPolicyErrorMessage(policy, "入口端口")}`);
-      if (await db.isHostPortUnavailableForExplicitUse(hostId, port, [...ownIds, ...state.shareableRuleIds], "tcp")) {
+      if (db.hostPortUsedIn(usage, hostId, port, { excludeRuleIds: [...ownIds, ...state.shareableRuleIds] })) {
         throw new Error(`入口 ${host.name} 的端口 ${port} 已被占用`);
       }
-      const owner = await db.getUserById(Number(template.userId));
-      if (owner && owner.role !== "admin") {
-        if (!await db.checkUserForwardGroupPermission(Number(owner.id), groupId)) throw new Error(`规则 ${sni} 的归属用户无权使用该转发组`);
-        const range = await db.getUserForwardGroupPlanPortRange(Number(owner.id), groupId);
-        if (range && !db.isPortAllowedByUserPlanRange(port, range)) throw new Error(`规则 ${sni} 的端口不在归属用户套餐范围内`);
-      }
     }
+  }
+  // Ownership checks do not depend on the entrance; run them once per owner.
+  if (enabledMembers.length === 0) return;
+  const owners = new Map<number, { permitted: boolean; range: any } | null>();
+  for (const template of templates) {
+    const port = Number(template.sourcePort);
+    const sni = normalizeSniValue(template.sni);
+    const ownerId = Number(template.userId);
+    if (!owners.has(ownerId)) {
+      const owner = await db.getUserById(ownerId);
+      owners.set(ownerId, !owner || owner.role === "admin" ? null : {
+        permitted: await db.checkUserForwardGroupPermission(ownerId, groupId),
+        range: await db.getUserForwardGroupPlanPortRange(ownerId, groupId),
+      });
+    }
+    const access = owners.get(ownerId);
+    if (!access) continue;
+    if (!access.permitted) throw new Error(`规则 ${sni} 的归属用户无权使用该转发组`);
+    if (access.range && !db.isPortAllowedByUserPlanRange(port, access.range)) throw new Error(`规则 ${sni} 的端口不在归属用户套餐范围内`);
   }
 }
 

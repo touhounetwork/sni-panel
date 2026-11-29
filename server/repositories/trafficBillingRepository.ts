@@ -16,6 +16,7 @@ import {
   type InsertTrafficBillingConfig,
 } from "../../drizzle/schema";
 import { executeRaw, getDatabaseKind, getDb, insertAndGetId, nowDate, queryRaw, quoteDbIdentifier, withDatabaseTransaction } from "../dbRuntime";
+import { boolValue } from "../dbCompat";
 import { getSetting, setSetting } from "./settingsRepository";
 import { formatTrafficMultiplier, normalizeTrafficMultiplier } from "../../shared/trafficMultiplier";
 
@@ -732,110 +733,145 @@ async function insertTrafficBillingCharge(input: {
   });
 }
 
-export async function billTrafficUsage(input: {
+export type TrafficBillingUsageInput = {
   userId: number;
   ruleId: number;
   bytes: number;
   resourceType: TrafficBillingResourceType;
   resourceId: number;
-}) {
-  return withDatabaseTransaction(async () => {
-  if (input.bytes <= 0) return null;
-  if (!(await getTrafficBillingEnabledForWrite())) return null;
-  const config = await findTrafficBillingConfig(input.resourceType, input.resourceId);
-  const pricePerGbMilliCents = configPriceMilliCents(config);
-  if (!config || pricePerGbMilliCents <= 0) return null;
+};
+
+const usageKey = (userId: number, resourceType: string, resourceId: number) => `${userId}:${resourceType}:${resourceId}`;
+const ruleUsageKey = (ruleId: number, resourceType: string, resourceId: number) => `${ruleId}:${resourceType}:${resourceId}`;
+
+/**
+ * Bills many rules in one transaction: usage rows are read once up front,
+ * every rule is computed in memory in order (several rules of one user add up
+ * on the same usage row exactly as successive single calls did), and the
+ * rows are written once by flush(). Charges are inserted immediately, in
+ * order, so a caller can react to each balance. The caller must hold the
+ * users' billing locks and run inside a transaction until flush() returns.
+ */
+export async function openTrafficBillingSession(inputs: TrafficBillingUsageInput[]) {
   const db = await getDb();
-  if (!db) return null;
-  // Lock the owning user before reading usage counters. This keeps the
-  // read/compute/write sequence atomic across multiple panel instances.
-  await lockTrafficBillingUserRows(input.userId);
-  const [usageRows, ruleUsageRows] = await Promise.all([
-    db.select().from(trafficBillingUsage).where(and(
-      eq(trafficBillingUsage.userId, input.userId),
-      eq(trafficBillingUsage.resourceType, input.resourceType),
-      eq(trafficBillingUsage.resourceId, input.resourceId),
-    )).limit(1),
-    db.select().from(trafficBillingRuleUsage).where(and(
-      eq(trafficBillingRuleUsage.ruleId, input.ruleId),
-      eq(trafficBillingRuleUsage.resourceType, input.resourceType),
-      eq(trafficBillingRuleUsage.resourceId, input.resourceId),
-    )).limit(1),
-  ]);
-  const usage = usageRows[0] as any;
-  const previousBytes = Number(usage?.totalBytes || 0);
-  const totalBytes = previousBytes + input.bytes;
-  const previousBilledGb = Number(usage?.billedGb || 0);
-  const multiplier = await getBillingResourceMultiplier(input.resourceType, input.resourceId, Number(config.multiplier || 100));
-  const ruleUsage = ruleUsageRows[0] as any;
-  const hasAnyRuleUsage = ruleUsage
-    ? true
-    : (await db.select({ id: trafficBillingRuleUsage.id }).from(trafficBillingRuleUsage).where(eq(trafficBillingRuleUsage.ruleId, input.ruleId)).limit(1)).length > 0;
-  const historicalRuleBytes = ruleUsage || hasAnyRuleUsage || !usage
-    ? 0
-    : Math.max(0, (await getHistoricalRuleTrafficBytes(input.ruleId)) - input.bytes);
-  const previousRuleBytes = Number(ruleUsage?.totalBytes || historicalRuleBytes);
-  const previousRuleBilledGb = Number(ruleUsage?.billedGb || (historicalRuleBytes > 0 ? Math.ceil(historicalRuleBytes / GB_BYTES) : 0));
-  const nextRuleBytes = previousRuleBytes + input.bytes;
-  const nextRuleBilledGb = billedFullGb(nextRuleBytes);
-  const newlyBilledGb = Math.max(0, nextRuleBilledGb - previousRuleBilledGb);
-  const storedRuleBilledGb = Math.max(previousRuleBilledGb, nextRuleBilledGb);
-  if (usage) {
-    await db.update(trafficBillingUsage).set({
-      totalBytes,
-      billedGb: previousBilledGb + newlyBilledGb,
-      pendingMilliCents: 0,
-      updatedAt: nowDate(),
-    } as any).where(eq(trafficBillingUsage.id, usage.id));
-  } else {
-    await db.insert(trafficBillingUsage).values({
-      userId: input.userId,
-      resourceType: input.resourceType,
-      resourceId: input.resourceId,
-      totalBytes,
-      billedGb: newlyBilledGb,
-      pendingMilliCents: 0,
-      updatedAt: nowDate(),
-    } as any);
-  }
-  if (ruleUsage) {
-    await db.update(trafficBillingRuleUsage).set({
-      userId: input.userId,
-      resourceType: input.resourceType,
-      resourceId: input.resourceId,
-      totalBytes: nextRuleBytes,
-      billedGb: storedRuleBilledGb,
-      pendingMilliCents: 0,
-      settled: false,
-      updatedAt: nowDate(),
-    } as any).where(eq(trafficBillingRuleUsage.id, ruleUsage.id));
-  } else {
-    await db.insert(trafficBillingRuleUsage).values({
+  const userIds = [...new Set(inputs.map((input) => Number(input.userId)))];
+  const ruleIds = [...new Set(inputs.map((input) => Number(input.ruleId)))];
+  const [usageRows, ruleUsageRows] = db && inputs.length ? await Promise.all([
+    db.select().from(trafficBillingUsage).where(inArray(trafficBillingUsage.userId, userIds)),
+    db.select().from(trafficBillingRuleUsage).where(inArray(trafficBillingRuleUsage.ruleId, ruleIds)),
+  ]) : [[], []];
+  const usage = new Map<string, any>((usageRows as any[]).map((row) => [usageKey(Number(row.userId), String(row.resourceType), Number(row.resourceId)), { ...row }]));
+  const ruleUsage = new Map<string, any>((ruleUsageRows as any[]).map((row) => [ruleUsageKey(Number(row.ruleId), String(row.resourceType), Number(row.resourceId)), { ...row }]));
+  const rulesWithUsage = new Set((ruleUsageRows as any[]).map((row) => Number(row.ruleId)));
+  const dirtyUsage = new Set<string>();
+  const dirtyRuleUsage = new Set<string>();
+  const multipliers = new Map<string, number>();
+
+  async function bill(input: TrafficBillingUsageInput, config: any) {
+    if (input.bytes <= 0) return null;
+    const pricePerGbMilliCents = configPriceMilliCents(config);
+    if (!config || pricePerGbMilliCents <= 0) return null;
+    const key = usageKey(input.userId, input.resourceType, input.resourceId);
+    const ruleKey = ruleUsageKey(input.ruleId, input.resourceType, input.resourceId);
+    const current = usage.get(key);
+    const previousBytes = Number(current?.totalBytes || 0);
+    const previousBilledGb = Number(current?.billedGb || 0);
+    const multiplierKey = `${input.resourceType}:${input.resourceId}`;
+    if (!multipliers.has(multiplierKey)) {
+      multipliers.set(multiplierKey, await getBillingResourceMultiplier(input.resourceType, input.resourceId, Number(config.multiplier || 100)));
+    }
+    const multiplier = multipliers.get(multiplierKey)!;
+    const currentRule = ruleUsage.get(ruleKey);
+    const historicalRuleBytes = currentRule || rulesWithUsage.has(input.ruleId) || !current
+      ? 0
+      : Math.max(0, (await getHistoricalRuleTrafficBytes(input.ruleId)) - input.bytes);
+    const previousRuleBytes = Number(currentRule?.totalBytes || historicalRuleBytes);
+    const previousRuleBilledGb = Number(currentRule?.billedGb || (historicalRuleBytes > 0 ? Math.ceil(historicalRuleBytes / GB_BYTES) : 0));
+    const nextRuleBytes = previousRuleBytes + input.bytes;
+    const nextRuleBilledGb = billedFullGb(nextRuleBytes);
+    const newlyBilledGb = Math.max(0, nextRuleBilledGb - previousRuleBilledGb);
+    usage.set(key, {
+      ...(current || { userId: input.userId, resourceType: input.resourceType, resourceId: input.resourceId }),
+      totalBytes: previousBytes + input.bytes,
+      billedGb: current ? previousBilledGb + newlyBilledGb : newlyBilledGb,
+    });
+    dirtyUsage.add(key);
+    ruleUsage.set(ruleKey, {
+      ...(currentRule || { ruleId: input.ruleId }),
+      userId: input.userId, resourceType: input.resourceType, resourceId: input.resourceId,
+      totalBytes: nextRuleBytes, billedGb: Math.max(previousRuleBilledGb, nextRuleBilledGb),
+    });
+    rulesWithUsage.add(input.ruleId);
+    dirtyRuleUsage.add(ruleKey);
+    if (newlyBilledGb <= 0) return null;
+    const amountCents = effectiveAmountCentsForGb(newlyBilledGb, pricePerGbMilliCents, multiplier);
+    return insertTrafficBillingCharge({
       userId: input.userId,
       ruleId: input.ruleId,
       resourceType: input.resourceType,
       resourceId: input.resourceId,
-      totalBytes: nextRuleBytes,
-      billedGb: storedRuleBilledGb,
-      pendingMilliCents: 0,
-      settled: false,
-      updatedAt: nowDate(),
-    } as any);
+      bytes: input.bytes,
+      billedGb: newlyBilledGb,
+      pricePerGbMilliCents,
+      multiplier,
+      amountCents,
+      description: `流量计费：${trafficBillingResourceLabel(input.resourceType)} #${input.resourceId} 新增 ${newlyBilledGb}GB x ${(multiplier / 100).toFixed(2)}`,
+    });
   }
-  if (newlyBilledGb <= 0) return null;
-  const amountCents = effectiveAmountCentsForGb(newlyBilledGb, pricePerGbMilliCents, multiplier);
-  return insertTrafficBillingCharge({
-    userId: input.userId,
-    ruleId: input.ruleId,
-    resourceType: input.resourceType,
-    resourceId: input.resourceId,
-    bytes: input.bytes,
-    billedGb: newlyBilledGb,
-    pricePerGbMilliCents,
-    multiplier,
-    amountCents,
-    description: `流量计费：${trafficBillingResourceLabel(input.resourceType)} #${input.resourceId} 新增 ${newlyBilledGb}GB x ${(multiplier / 100).toFixed(2)}`,
-  });
+
+  async function flush() {
+    if (!db) return;
+    const updatedAt = nowDate();
+    const caseUpdate = async (tableName: string, rows: any[], columns: string[], fixed: Record<string, unknown>) => {
+      const q = quoteDbIdentifier;
+      for (let index = 0; index < rows.length; index += 200) {
+        const batch = rows.slice(index, index + 200);
+        const params: unknown[] = [];
+        const sets = columns.map((column) => {
+          const whens = batch.map((row) => { params.push(Number(row.id), row[column]); return "WHEN ? THEN ?"; }).join(" ");
+          return `${q(column)} = CASE ${q("id")} ${whens} ELSE ${q(column)} END`;
+        });
+        for (const [column, value] of Object.entries(fixed)) { sets.push(`${q(column)} = ?`); params.push(value); }
+        params.push(...batch.map((row) => Number(row.id)));
+        await executeRaw(`UPDATE ${q(tableName)} SET ${sets.join(", ")} WHERE ${q("id")} IN (${batch.map(() => "?").join(",")})`, params);
+      }
+    };
+    const usageRowsToWrite = [...dirtyUsage].map((key) => usage.get(key));
+    const ruleRowsToWrite = [...dirtyRuleUsage].map((key) => ruleUsage.get(key));
+    await caseUpdate("traffic_billing_usage", usageRowsToWrite.filter((row) => row.id), ["totalBytes", "billedGb"], { pendingMilliCents: 0, updatedAt });
+    await caseUpdate("traffic_billing_rule_usage", ruleRowsToWrite.filter((row) => row.id), ["userId", "resourceType", "resourceId", "totalBytes", "billedGb"],
+      { pendingMilliCents: 0, settled: boolValue(false), updatedAt });
+    const newUsage = usageRowsToWrite.filter((row) => !row.id);
+    if (newUsage.length) await db.insert(trafficBillingUsage).values(newUsage.map((row) => ({
+      userId: row.userId, resourceType: row.resourceType, resourceId: row.resourceId,
+      totalBytes: row.totalBytes, billedGb: row.billedGb, pendingMilliCents: 0, updatedAt,
+    })) as any);
+    const newRuleUsage = ruleRowsToWrite.filter((row) => !row.id);
+    if (newRuleUsage.length) await db.insert(trafficBillingRuleUsage).values(newRuleUsage.map((row) => ({
+      userId: row.userId, ruleId: row.ruleId, resourceType: row.resourceType, resourceId: row.resourceId,
+      totalBytes: row.totalBytes, billedGb: row.billedGb, pendingMilliCents: 0, settled: false, updatedAt,
+    })) as any);
+    dirtyUsage.clear();
+    dirtyRuleUsage.clear();
+  }
+
+  return { bill, flush };
+}
+
+export async function billTrafficUsage(input: TrafficBillingUsageInput) {
+  return withDatabaseTransaction(async () => {
+    if (input.bytes <= 0) return null;
+    if (!(await getTrafficBillingEnabledForWrite())) return null;
+    const config = await findTrafficBillingConfig(input.resourceType, input.resourceId);
+    if (!config || configPriceMilliCents(config) <= 0) return null;
+    if (!(await getDb())) return null;
+    // Lock the owning user before reading usage counters. This keeps the
+    // read/compute/write sequence atomic across multiple panel instances.
+    await lockTrafficBillingUserRows(input.userId);
+    const session = await openTrafficBillingSession([input]);
+    const charge = await session.bill(input, config);
+    await session.flush();
+    return charge;
   });
 }
 

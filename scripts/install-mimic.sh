@@ -51,6 +51,57 @@ require_root() {
   fi
 }
 
+# Ownership records let the Agent uninstaller remove only what ForwardX added.
+# This block is identical to the panel-served Agent installer's (tested).
+FORWARDX_OWNED_LIST="${FORWARDX_OWNED_LIST:-/var/lib/forwardx-agent/owned.list}"
+fwx_own() {
+  mkdir -p "${FORWARDX_OWNED_LIST%/*}" 2>/dev/null || return 0
+  printf "%s\n" "$*" >> "$FORWARDX_OWNED_LIST" 2>/dev/null || true
+}
+fwx_pkg_snapshot() {
+  if command -v dpkg-query >/dev/null 2>&1; then
+    dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1 ~ /^.i/ {print "pkg apt " $2}'
+  elif command -v rpm >/dev/null 2>&1; then
+    rpm -qa --qf 'pkg rpm %{NAME}\n' 2>/dev/null
+  elif command -v apk >/dev/null 2>&1; then
+    apk info 2>/dev/null | sed 's/^/pkg apk /'
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Qq 2>/dev/null | sed 's/^/pkg pacman /'
+  fi | LC_ALL=C sort -u
+}
+# The outermost installer run owns the window; nested installers (Mimic) and
+# the discovery bootstrap share it through FORWARDX_PKG_BASELINE.
+fwx_pkg_track_begin() {
+  if [ -n "${FORWARDX_PKG_BASELINE:-}" ] && [ -f "$FORWARDX_PKG_BASELINE" ]; then return 0; fi
+  FORWARDX_PKG_BASELINE="$(mktemp /tmp/forwardx-pkg-baseline.XXXXXX 2>/dev/null)" || return 0
+  FWX_PKG_TRACK_OWNER=1
+  # The discovery bootstrap snapshots before it installs jq and passes it on.
+  if [ -f "${FORWARDX_PKG_SEED:-}" ]; then cat "$FORWARDX_PKG_SEED" > "$FORWARDX_PKG_BASELINE"; else fwx_pkg_snapshot > "$FORWARDX_PKG_BASELINE" 2>/dev/null || true; fi
+  export FORWARDX_PKG_BASELINE
+}
+fwx_pkg_track_end() {
+  [ "${FWX_PKG_TRACK_OWNER:-}" = 1 ] && [ -f "${FORWARDX_PKG_BASELINE:-}" ] || return 0
+  local AFTER
+  AFTER="$(mktemp /tmp/forwardx-pkg-after.XXXXXX 2>/dev/null)" || { rm -f "$FORWARDX_PKG_BASELINE"; return 0; }
+  fwx_pkg_snapshot > "$AFTER" 2>/dev/null || true
+  LC_ALL=C comm -13 "$FORWARDX_PKG_BASELINE" "$AFTER" | grep -vE '^pkg [a-z]+ (ca-certificates|curl|openssl|iproute2?|procps(-ng)?|iptables(-nft|-legacy)?|nftables|systemd|openrc|coreutils|kmod|linux-image.*|linux-modules.*|linux-firmware.*|kernel(-core|-modules.*)?|linux|linux-lts)$' | while read -r LINE; do fwx_own "$LINE"; done
+  rm -f "$FORWARDX_PKG_BASELINE" "$AFTER"
+  FWX_PKG_TRACK_OWNER=
+}
+# A DKMS source tree and registration ForwardX is about to add for the first time.
+fwx_own_new_dkms() {
+  fwx_own_new_path dir "/usr/src/mimic-${TARGET_VERSION}"
+  if ! command -v dkms >/dev/null 2>&1 || [ -z "$(dkms status "mimic/${TARGET_VERSION}" 2>/dev/null || true)" ]; then
+    fwx_own dkms "mimic/${TARGET_VERSION}"
+  fi
+}
+
+# Claim a path for removal on uninstall only when it does not exist yet.
+fwx_own_new_path() {
+  local kind="$1" path="$2"
+  [ -e "$path" ] || fwx_own "$kind" "$path"
+}
+
 kernel_ge_61() {
   awk -v r="$(uname -r)" 'BEGIN {
     split(r, a, "[.-]");
@@ -711,6 +762,7 @@ record_mimic_cli_variant() {
 install_prebuilt_mimic_cli() {
   local candidate="$1" hack="$2"
   mkdir -p /usr/local/bin
+  fwx_own_new_path file /usr/local/bin/mimic
   install -m 0755 "$candidate" /usr/local/bin/mimic
   hash -r 2>/dev/null || true
   record_mimic_cli_variant "$hack"
@@ -966,6 +1018,7 @@ _install_mimic_binary_from_src() {
   bin_file="$(find "$src_dir" -maxdepth 3 -type f -path '*/out/mimic' | head -1)"
   if [ -n "$bin_file" ] && [ -x "$bin_file" ]; then
     mkdir -p /usr/local/bin
+    fwx_own_new_path file /usr/local/bin/mimic
     install -m 0755 "$bin_file" /usr/local/bin/mimic
     hash -r 2>/dev/null || true
     record_mimic_cli_variant "${MIMIC_CHECKSUM_HACK:-kfunc}"
@@ -1034,6 +1087,7 @@ _install_mimic_service_from_src() {
   [ -n "${mkdir_bin}" ] || mkdir_bin="/bin/mkdir"
   unit_path="/etc/systemd/system/mimic@.service"
 
+  fwx_own_new_path file "${unit_path}"
   mkdir -p "$(dirname "${unit_path}")"
   cat > "${unit_path}" <<EOF
 [Unit]
@@ -1080,6 +1134,8 @@ install_mimic_bpf_dropin() {
   local dropin_dir="/etc/systemd/system/mimic@.service.d"
   local dropin_path="${dropin_dir}/forwardx-bpf.conf"
   local tmp_path="${dropin_path}.tmp.$$"
+  fwx_own_new_path dir "${dropin_dir}"
+  fwx_own_new_path file "${dropin_path}"
   mkdir -p "${dropin_dir}"
   cat > "${tmp_path}" <<'EOF'
 [Service]
@@ -1124,6 +1180,7 @@ install_mimic_dkms_source() {
     || { log "Mimic helper tool build failed; inspect the compiler output above"; return 1; }
 
   dkms_src="/usr/src/mimic-${TARGET_VERSION}"
+  fwx_own_new_dkms
   rm -rf "$dkms_src"
   cp -r "$src_dir" "$dkms_src"
 
@@ -1256,6 +1313,7 @@ install_mimic_kmod_with_prebuilt_cli() {
 
   if command -v dkms >/dev/null 2>&1; then
     dkms_src="/usr/src/mimic-${TARGET_VERSION}"
+    fwx_own_new_dkms
     rm -rf -- "/usr/src/mimic-${TARGET_VERSION:?}"
     cp -r "$src_dir" "$dkms_src"
     _write_mimic_dkms_conf "$dkms_src"
@@ -1277,6 +1335,7 @@ install_mimic_kmod_with_prebuilt_cli() {
     [ -n "$ko_file" ] || { log "mimic.ko not found after build"; return 1; }
     kmod_dir="/lib/modules/$(uname -r)/updates/dkms"
     mkdir -p "$kmod_dir"
+    fwx_own_new_path file "$kmod_dir/mimic.ko"
     install -m 0644 "$ko_file" "$kmod_dir/mimic.ko"
     depmod -a 2>/dev/null || true
   fi
@@ -1328,6 +1387,7 @@ install_mimic_make_only() {
 
   kmod_dir="/lib/modules/$(uname -r)/updates/dkms"
   mkdir -p "$kmod_dir"
+  fwx_own_new_path file "$kmod_dir/mimic.ko"
   install -m 0644 "$ko_file" "$kmod_dir/mimic.ko"
   depmod -a 2>/dev/null || true
 
@@ -1347,11 +1407,10 @@ prompt_source_build() {
   local answer=""
   log "pre-built mimic packages are not available for this system (family: ${1:-unknown})"
   log "installing from source requires gcc, make, and kernel headers (~5-10 min)"
-  if ! [ -r /dev/tty ]; then
+  if ! { exec 3<>/dev/tty; } 2>/dev/null; then
     log "no interactive terminal detected; skipping mimic source build (re-run with FORWARDX_INSTALL_MIMIC=yes to force)"
     return 1
   fi
-  exec 3<>/dev/tty
   printf '[ForwardX mimic] Compile and install mimic from source? [y/N]: ' >&3
   IFS= read -r answer <&3 || answer=""
   exec 3>&-
@@ -1398,6 +1457,10 @@ restore_mimic_units() {
 
 main() {
   require_root
+  # Standalone runs (boot-time repair) record their own packages; under the
+  # Agent installer the outer window already covers them.
+  fwx_pkg_track_begin
+  trap fwx_pkg_track_end EXIT
 
   command -v curl >/dev/null 2>&1 || die "curl is required"
   command -v awk  >/dev/null 2>&1 || die "awk is required"

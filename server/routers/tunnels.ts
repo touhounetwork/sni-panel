@@ -658,20 +658,31 @@ async function attachTunnelEndpointHosts(tunnels: any[], options: { includeLaten
     if (entryGroupId > 0) endpointGroupIds.add(entryGroupId);
     if (exitGroupId > 0) endpointGroupIds.add(exitGroupId);
   }
-  await Promise.all(tunnels.map(async (tunnel) => {
-    const hops = await hopRepo.getTunnelHops(Number(tunnel.id));
-    const hopIds = (hops || []).map((hop: any) => Number(hop.hostId)).filter((id: number) => Number.isFinite(id) && id > 0);
+  const tunnelIds = tunnels.map((tunnel) => Number(tunnel.id));
+  const [allHops, allExitNodes] = await Promise.all([
+    hopRepo.getTunnelHopsByTunnelIds(tunnelIds),
+    hopRepo.getTunnelExitNodesByTunnelIds(tunnelIds),
+  ]);
+  const groupByTunnel = <T extends { tunnelId: unknown }>(rows: T[]) => {
+    const map = new Map<number, T[]>();
+    for (const row of rows) map.set(Number(row.tunnelId), [...(map.get(Number(row.tunnelId)) || []), row]);
+    return map;
+  };
+  const hopsByTunnel = groupByTunnel(allHops as any[]);
+  const exitNodesByTunnel = groupByTunnel(allExitNodes as any[]);
+  for (const tunnel of tunnels) {
+    const hops = hopsByTunnel.get(Number(tunnel.id)) || [];
+    const hopIds = hops.map((hop: any) => Number(hop.hostId)).filter((id: number) => Number.isFinite(id) && id > 0);
     if (hopIds.length >= 2) {
       hopHostIdsByTunnel.set(Number(tunnel.id), hopIds);
       for (const hostId of hopIds) hostIds.add(hostId);
     }
-    const hopConnectHosts = (hops || []).map((hop: any) => {
+    const hopConnectHosts = hops.map((hop: any) => {
       const value = String((hop as any).connectHost || "").trim();
       return value ? value : null;
     });
     if (hopConnectHosts.length >= 2) hopConnectHostsByTunnel.set(Number(tunnel.id), hopConnectHosts);
-    const extraExitNodes = await hopRepo.getTunnelExitNodes(Number(tunnel.id));
-    const normalizedExtraExitNodes = (extraExitNodes || [])
+    const normalizedExtraExitNodes = (exitNodesByTunnel.get(Number(tunnel.id)) || [])
       .map((node: any) => ({
         id: Number(node.id),
         seq: Number(node.seq),
@@ -685,7 +696,7 @@ async function attachTunnelEndpointHosts(tunnels: any[], options: { includeLaten
       extraExitNodesByTunnel.set(Number(tunnel.id), normalizedExtraExitNodes);
       for (const node of normalizedExtraExitNodes) hostIds.add(Number(node.hostId));
     }
-  }));
+  }
   if (endpointGroupIds.size > 0) {
     const endpointGroups = await db.getForwardGroups(undefined, {
       includeRuntime: false,
@@ -703,10 +714,7 @@ async function attachTunnelEndpointHosts(tunnels: any[], options: { includeLaten
   const latestLatencySeriesByTunnel: Map<number, any[]> = options.includeLatencySeries === false
     ? new Map()
     : await db.getLatestTunnelLatencySeries(tunnels.map((tunnel) => Number(tunnel.id)));
-  await Promise.all(Array.from(hostIds).map(async (hostId) => {
-    const host = await db.getHostById(hostId);
-    if (host) hostMap.set(hostId, host);
-  }));
+  for (const host of hostIds.size ? await db.getHostsByIds(Array.from(hostIds)) : []) hostMap.set(Number(host.id), host);
   const hostSummary = (host: any) => host ? {
     id: host.id,
     name: host.name,

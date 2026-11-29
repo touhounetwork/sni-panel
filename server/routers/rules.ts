@@ -244,8 +244,8 @@ async function withRuleResourceAccess(
     .filter((rule) => rule.isEnabled)
     .flatMap(entryHostsForRule)
     .filter((id) => id > 0)));
-  const onlineHosts = new Map(await Promise.all(occupancyHostIds.map(async (id) =>
-    [id, isHostStatusOnline(await db.getHostById(id))] as const)));
+  const onlineHosts = new Map((occupancyHostIds.length > 0 ? await db.getHostsByIds(occupancyHostIds) : [])
+    .map((host) => [Number(host.id), isHostStatusOnline(host)] as const));
   const decorateOccupancy = (rule: ForwardRule): ForwardRuleView => {
     const warnings = rule.isEnabled && !normalizeSniValue(rule.sni)
       && (rule.forwardType === "iptables" || rule.forwardType === "nftables")

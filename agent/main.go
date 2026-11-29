@@ -2890,7 +2890,17 @@ func main() {
 	configPath := flag.String("config", defaultConfigPath, "config file")
 	onceRegister := flag.Bool("register", false, "register and exit")
 	postInstall := flag.String("post-install", "", "run the panel's post-install command for install|upgrade and exit")
+	uninstallCleanup := flag.Bool("uninstall-cleanup", false, "remove runtimes, firewall rules and dependencies this Agent set up, then exit (run by the uninstaller)")
+	uninstallPackagePlan := flag.Bool("uninstall-package-plan", false, "list the package groups uninstall would remove (id<TAB>label<TAB>packages) and exit")
+	uninstallKeepGroups := flag.String("uninstall-keep-package-groups", "", "comma-separated package group ids -uninstall-cleanup keeps installed")
 	flag.Parse()
+	if *uninstallPackagePlan {
+		os.Exit(printUninstallPackagePlan(os.Stdout))
+	}
+	if *uninstallCleanup {
+		// Needs no configuration: uninstall must work even when it is gone.
+		os.Exit(runUninstallCleanup(os.Stdout, parseKeptPackageGroups(*uninstallKeepGroups)))
+	}
 
 	resolvedConfigPath, cfg, err := loadConfigWithFallback(*configPath)
 	if err != nil {

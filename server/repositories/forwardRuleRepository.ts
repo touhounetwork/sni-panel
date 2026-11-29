@@ -9,7 +9,8 @@ import { normalizePositiveIds, normalizeSniValue, sqlBool } from "./repositoryUt
 import { pageResult, pageWindowForTotal, type PageRequest } from "../../shared/pagination";
 import { getSniRuleGroupKey } from "../../shared/sni";
 import { assertRuleWritable } from "../../shared/ruleLimits";
-import { recordConfigAuditEvent, shouldAuditConfigPatch } from "../configAudit";
+import { recordConfigAuditEvent, recordConfigAuditEvents, shouldAuditConfigPatch } from "../configAudit";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { withKeyedTaskLock, withTrafficBillingUserLock } from "../keyedTaskLock";
 import { getForwardChainSniEntryRuleIds } from "./forwardChainSniEntryScope";
 import { dashboardSummaries } from "../backgroundSummaryCache";
@@ -18,15 +19,22 @@ import { assertRuleStock } from "./productStockRepository";
 import { replacePersonalRuleGroups, withPersonalRuleGroupLock } from "./ruleGroupRepository";
 import { recordForwardGroupOrdinaryRuntimeReport } from "../forwardGroupAdjustments";
 
-async function invalidateRuleDashboardSummaries(rule: any) {
-  if (!rule) return;
-  const ids = [Number(rule.userId || 0)];
-  if (rule.forwardGroupRuleId) {
-    const parent = await getForwardRuleById(Number(rule.forwardGroupRuleId));
+async function invalidateRuleDashboardSummaries(...rules: any[]) {
+  const ids: number[] = [];
+  const parents = new Map<number, Promise<any>>();
+  for (const rule of rules) {
+    if (!rule) continue;
+    ids.push(Number(rule.userId || 0));
+    const parentId = Number(rule.forwardGroupRuleId || 0);
+    if (parentId <= 0) continue;
+    // Before and after images usually share the template; read it once.
+    if (!parents.has(parentId)) parents.set(parentId, getForwardRuleById(parentId));
+    const parent = await parents.get(parentId);
     if (parent?.isForwardGroupTemplate && parent.forwardGroupId === rule.forwardGroupId) ids.push(Number(parent.userId));
   }
+  if (ids.length === 0) return;
   await afterDatabaseCommit(() => {
-    const userIds = ids.filter(id => id > 0);
+    const userIds = [...new Set(ids.filter(id => id > 0))];
     dashboardSummaries.clear(userIds);
     for (const id of userIds) displayQueries.invalidate({ id, role: "user" });
   });
@@ -1272,7 +1280,12 @@ export async function createForwardRule(rule: InsertForwardRule & { personalGrou
       await replacePersonalRuleGroups(Number(payload.userId), id, personalGroupIds);
       return id;
     }))
-    : await withDatabaseTransaction(insert);
+    // Safe to replay: only the stock check and the insert. MariaDB 11.6.2+
+    // (innodb_snapshot_isolation) aborts a competing buyer with ER_CHECKREAD;
+    // a fresh attempt then reports the real stock or per-user limit.
+    : await withDatabaseTransaction(insert, { retryConflicts: true });
+  const batch = forwardRuleUpdateBatch.getStore();
+  if (batch) { batch.creates.push(id); return id; }
   const created = await getForwardRuleById(id).catch(() => undefined);
   await invalidateRuleDashboardSummaries(created);
   await recordConfigAuditEvent({ resourceType: "forward_rule", resourceId: id, hostId: Number((created as any)?.hostId || 0), action: "create", after: created });
@@ -1364,7 +1377,47 @@ export async function reorderForwardRules(category: ForwardRuleSortCategory, ids
   }
 }
 
-export async function updateForwardRule(id: number, input: Partial<InsertForwardRule> & { personalGroupIds?: number[] }) {
+type ForwardRuleUpdateBatch = { updates: Array<{ id: number; before: any; audit: boolean }>; creates: number[] };
+const forwardRuleUpdateBatch = new AsyncLocalStorage<ForwardRuleUpdateBatch>();
+
+/**
+ * Within `work`, rule updates still write immediately, but the post-write
+ * bookkeeping (re-read, dashboard invalidation, audit rows) is collected and
+ * done once at the end: one batched read and multi-row audit INSERTs instead
+ * of several statements per rule. Must run inside the caller's transaction so
+ * the audit rows commit or roll back with the updates.
+ */
+export async function withForwardRuleUpdateBatch<T>(work: () => Promise<T>): Promise<T> {
+  if (forwardRuleUpdateBatch.getStore()) return work();
+  const batch: ForwardRuleUpdateBatch = { updates: [], creates: [] };
+  const result = await forwardRuleUpdateBatch.run(batch, work);
+  // A rule created in this batch is recorded once as a create of its final state.
+  const createdIds = new Set(batch.creates);
+  const updates = batch.updates.filter((update) => !createdIds.has(update.id));
+  if (updates.length || createdIds.size) {
+    const afterById = new Map((await getForwardRulesByIds([...updates.map((update) => update.id), ...createdIds])).map((rule: any) => [Number(rule.id), rule]));
+    await invalidateRuleDashboardSummaries(
+      ...updates.flatMap((update) => [update.before, afterById.get(update.id)]),
+      ...[...createdIds].map((id) => afterById.get(id)),
+    );
+    await recordConfigAuditEvents([
+      ...[...createdIds].filter((id) => afterById.has(id)).map((id) => {
+        const after = afterById.get(id);
+        return { resourceType: "forward_rule" as const, resourceId: id, hostId: Number(after?.hostId || 0), action: "create" as const, after };
+      }),
+      ...updates.filter((update) => update.audit).map(({ id, before }) => {
+        const after = afterById.get(id);
+        return { resourceType: "forward_rule" as const, resourceId: id, hostId: Number(after?.hostId || before?.hostId || 0), action: "update" as const, before, after };
+      }),
+    ]);
+  }
+  return result;
+}
+
+export async function updateForwardRule(
+  id: number, input: Partial<InsertForwardRule> & { personalGroupIds?: number[] },
+  options: { before?: any } = {},
+) {
   const db = await getDb();
   if (!db) return;
   const { personalGroupIds, ...data } = input;
@@ -1372,7 +1425,9 @@ export async function updateForwardRule(id: number, input: Partial<InsertForward
   const audit = shouldAuditConfigPatch(data as any);
   const changesDisplay = audit || ["isRunning", "isEnabled", "runtimeDiagnostic", "protocolBlockReason", "ruleLimitReason", "disabledByUser", "disabledByGroup", "disabledByTunnel"]
     .some(key => Object.hasOwn(data, key));
-  const before = changesDisplay ? await getForwardRuleById(id).catch(() => undefined) : undefined;
+  // Callers that already hold the current row (group sync, under its lock)
+  // pass it to avoid a second read per rule.
+  const before = changesDisplay ? options.before ?? await getForwardRuleById(id).catch(() => undefined) : undefined;
   const save = async () => (await getDb())!.update(forwardRules).set({ ...data, updatedAt: nowDate() }).where(eq(forwardRules.id, id));
   const stockKeys = ["userId", "hostId", "tunnelId", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "pendingDelete"] as const;
   // The patch itself must guarantee a non-root result. An earlier read of a
@@ -1391,7 +1446,8 @@ export async function updateForwardRule(id: number, input: Partial<InsertForward
     // an unchecked overwrite. No writes have happened yet; safely retry.
     if (!current || stockKeys.some(key => Number(current[key] || 0) !== Number((expected as any)[key] || 0))) throw new Error("规则已变更，请刷新后重试");
     return save();
-  }) : save();
+    // Replays only reads, the stock check and this single UPDATE.
+  }, { retryConflicts: true }) : save();
   if (personalGroupIds !== undefined) {
     const owner = before || await getForwardRuleById(id);
     if (!owner) throw new Error("规则不存在");
@@ -1400,10 +1456,16 @@ export async function updateForwardRule(id: number, input: Partial<InsertForward
       await replacePersonalRuleGroups(Number(owner.userId), id, personalGroupIds);
     }));
   } else await write();
+  const batch = forwardRuleUpdateBatch.getStore();
+  if (before && batch) {
+    // Several updates of one rule in a batch: keep the earliest image.
+    if (!batch.updates.some((update) => update.id === id)) batch.updates.push({ id, before, audit });
+    else if (audit) batch.updates.find((update) => update.id === id)!.audit = true;
+    return;
+  }
   if (before) {
     const after = await getForwardRuleById(id).catch(() => undefined);
-    await invalidateRuleDashboardSummaries(before);
-    await invalidateRuleDashboardSummaries(after);
+    await invalidateRuleDashboardSummaries(before, after);
     if (audit) await recordConfigAuditEvent({ resourceType: "forward_rule", resourceId: id, hostId: Number((after as any)?.hostId || (before as any)?.hostId || 0), action: "update", before, after });
   }
 }
@@ -1686,7 +1748,7 @@ export async function markForwardRulesNotRunning(ids: number[]) {
   await afterDatabaseCommit(() => {
     for (const rule of changed) recordForwardGroupOrdinaryRuntimeReport(rule, false);
   });
-  for (const rule of changed) await invalidateRuleDashboardSummaries(rule);
+  await invalidateRuleDashboardSummaries(...changed);
   return ruleIds.length;
 }
 
@@ -1705,7 +1767,7 @@ export async function markForwardRulesRunning(ids: number[]) {
   await afterDatabaseCommit(() => {
     for (const rule of changed) recordForwardGroupOrdinaryRuntimeReport(rule, true);
   });
-  for (const rule of changed) await invalidateRuleDashboardSummaries(rule);
+  await invalidateRuleDashboardSummaries(...changed);
   return ruleIds.length;
 }
 
@@ -1750,6 +1812,6 @@ export async function disableForwardRulesOutsideHostPortRange(
      WHERE ${quoteIdentifier("id")} IN ${inList(ids).sql}`,
     [boolValue(false), boolValue(false), message, now, ...ids],
   );
-  for (const rule of affected) await invalidateRuleDashboardSummaries(rule);
+  await invalidateRuleDashboardSummaries(...affected);
   return affected.length;
 }

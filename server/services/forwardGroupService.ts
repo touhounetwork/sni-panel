@@ -407,7 +407,7 @@ async function updateForwardGroupFromInputUnlocked(id: number, input: ForwardGro
     await db.runForwardGroupFailover(id, { manual: true, forceSync: membersChanged });
     if (membersChanged) await db.refreshForwardGroupReferences(id, { reason: `${normalized.data.groupMode}-group-members-updated`, previousHostIds });
     if (!membersChanged && entryDomainChanged) {
-      await db.refreshForwardGroupReferences(id, { reason: "entry-group-domain-updated" });
+      await db.refreshForwardGroupReferences(id, { reason: "entry-group-domain-updated", dependentModes: ["chain"] });
     } else if (!membersChanged && exitStrategyChanged) {
       await db.refreshForwardGroupReferences(id, { reason: "exit-group-strategy-updated" });
     }

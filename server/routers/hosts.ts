@@ -1617,8 +1617,9 @@ export const hostsRouter = router({
         const missing: number[] = [];
         const uniqueHostIds = Array.from(new Set(input.hostIds.map((id) => Number(id)).filter((id) => id > 0)));
         const onlineHosts: any[] = [];
+        const hostById = new Map((uniqueHostIds.length ? await db.getHostsByIds(uniqueHostIds) : []).map((row) => [Number(row.id), row]));
         for (const hostId of uniqueHostIds) {
-          const host = await db.getHostById(hostId);
+          const host = hostById.get(hostId);
           if (!host) {
             missing.push(hostId);
             continue;

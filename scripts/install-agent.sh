@@ -304,16 +304,35 @@ do_install_tool() {
   fi
 }
 
-do_uninstall() {
-  require_root
-  echo "======================================"
-  echo "  ForwardX Agent 卸载程序（本地）"
-  echo "======================================"
+# Agents older than 3.12 cannot clean up themselves. Remove only NAT/FORWARD
+# rules that match a forwarding target the Agent recorded.
+uninstall_recorded_port_nat() {
+  local info port target tport proto bin p dnat state
+  for info in "$STATE_DIR"/target_*.info; do
+    [ -f "$info" ] || continue
+    port="${info##*/target_}"; port="${port%.info}"
+    case "$port" in ''|*[!0-9]*) continue ;; esac
+    target=''; tport=''; proto=''
+    { read -r target; read -r tport; read -r proto; } < "$info" || true
+    case "$tport" in ''|*[!0-9]*) continue ;; esac
+    case "$target" in ''|*[!0-9A-Fa-f.:]*) continue ;; esac
+    bin=iptables; dnat="$target:$tport"
+    case "$target" in *:*) bin=ip6tables; dnat="[$target]:$tport" ;; esac
+    command -v "$bin" >/dev/null 2>&1 || continue
+    for p in tcp udp; do
+      case "$proto" in tcp|udp) [ "$p" = "$proto" ] || continue ;; esac
+      state=''; [ "$p" = tcp ] && state='-m state --state ESTABLISHED,RELATED'
+      while "$bin" -w 5 -t nat -D PREROUTING -p "$p" --dport "$port" -j DNAT --to-destination "$dnat" 2>/dev/null; do :; done
+      while "$bin" -w 5 -t nat -D POSTROUTING -p "$p" -d "$target" --dport "$tport" -j MASQUERADE 2>/dev/null; do :; done
+      while "$bin" -w 5 -D FORWARD -p "$p" -d "$target" --dport "$tport" -j ACCEPT 2>/dev/null; do :; done
+      while "$bin" -w 5 -D FORWARD -p "$p" -s "$target" --sport "$tport" $state -j ACCEPT 2>/dev/null; do :; done
+    done
+  done
+}
 
-  remove_service_by_name "$SERVICE_NAME"
-
+uninstall_basic_cleanup() {
   if command -v nft >/dev/null 2>&1; then
-    nft delete table inet forwardx_connection_limits 2>/dev/null || true
+    for table in forwardx forwardx_traffic forwardx_connection_limits; do nft delete table inet "$table" 2>/dev/null || true; done
   fi
 
   # Remove only distinct-IP admission owned by ForwardX, after stopping its
@@ -358,6 +377,50 @@ do_uninstall() {
     kill "$pid" 2>/dev/null || true
   done
 
+  uninstall_recorded_port_nat
+  rm -f /etc/sysctl.d/99-forwardx-source-accounting.conf /etc/sysctl.d/99-forwardx-forwarding.conf /etc/modules-load.d/forwardx-source-accounting.conf || true
+  remove_service_by_name forwardx-mimic-repair
+  rm -rf /usr/local/lib/forwardx || true
+}
+
+# Asks, before anything is removed, which ForwardX-installed package groups
+# to keep (Enter = remove). Prints the kept group ids, comma-separated.
+# Without a usable terminal or with an older Agent nothing is asked.
+choose_kept_package_groups() {
+  local plan id label pkgs answer kept="" count
+  [ -x "$GO_AGENT_BIN" ] && "$GO_AGENT_BIN" -h 2>&1 | grep -q -- "-uninstall-package-plan" || return 0
+  { : < /dev/tty > /dev/tty; } 2>/dev/null || return 0
+  plan="$("$GO_AGENT_BIN" -uninstall-package-plan 2>/dev/null)" || return 0
+  [ -n "$plan" ] || return 0
+  echo "以下软件包由 ForwardX 安装，可一并卸载（直接回车为“是”）：" > /dev/tty
+  while IFS=$'\t' read -r id label pkgs; do
+    [ -n "$id" ] || continue
+    count="$(printf "%s\n" $pkgs | wc -l | tr -d " ")"
+    printf "  卸载%s（%s 个：%s）？[Y/n] " "$label" "$count" "$pkgs" > /dev/tty
+    IFS= read -r answer < /dev/tty || answer=""
+    case "$answer" in n|N|no|NO|No|否) kept="${kept:+$kept,}$id" ;; esac
+  done <<< "$plan"
+  printf "%s" "$kept"
+}
+
+do_uninstall() {
+  require_root
+  echo "======================================"
+  echo "  ForwardX Agent 卸载程序（本地）"
+  echo "======================================"
+
+  local KEEP_GROUPS=""
+  KEEP_GROUPS="$(choose_kept_package_groups)"
+  remove_service_by_name "$SERVICE_NAME"
+
+  # The Agent removes every port, rule and dependency it set up; older binaries
+  # without this mode get the basic cleanup instead.
+  if [ -x "$GO_AGENT_BIN" ] && "$GO_AGENT_BIN" -h 2>&1 | grep -q -- '-uninstall-cleanup'; then
+    "$GO_AGENT_BIN" -uninstall-cleanup ${KEEP_GROUPS:+-uninstall-keep-package-groups="$KEEP_GROUPS"} || echo '[警告] 部分清理未完成，继续卸载'
+  else
+    uninstall_basic_cleanup
+  fi
+
   for SVC in /etc/systemd/system/forwardx-socat-*.service /etc/systemd/system/forwardx-realm-*.service /etc/systemd/system/forwardx-gost-*.service /etc/systemd/system/forwardx-nginx.service /etc/systemd/system/forwardx-udp2raw-*.service /etc/systemd/system/forwardx-runtime.service /etc/systemd/system/forwardx-tunnel-runtime.service /etc/systemd/system/forwardx-gost.service /etc/systemd/system/forwardx-tunnels.service; do
     if [ -f "$SVC" ]; then
       SVCNAME="$(basename "$SVC" .service)"
@@ -371,8 +434,15 @@ do_uninstall() {
     fi
   done
 
-  rm -f "$GO_AGENT_BIN" "$FXP_BIN" "$RUNTIME_BIN" "$NGINX_BIN" /usr/local/bin/forwardx-udp2raw
-  rm -rf "$CONFIG_DIR" "$LEGACY_CONFIG_DIR" "$LOG_DIR" "$STATE_DIR" /etc/forwardx/runtime /etc/forwardx/realm /etc/forwardx-runtime /etc/forwardx-tunnel-runtime /etc/forwardx-gost /etc/forwardx-tunnels /etc/forwardx/nginx
+  rm -f "$GO_AGENT_BIN" "$FXP_BIN" "$RUNTIME_BIN" "$NGINX_BIN" /usr/local/bin/forwardx-udp2raw /usr/local/bin/realm.candidate.* /usr/local/bin/fwxm.new || true
+  rm -rf "$CONFIG_DIR" "$LEGACY_CONFIG_DIR" "$LOG_DIR" "$STATE_DIR" /etc/forwardx/runtime /etc/forwardx/realm /etc/forwardx-runtime /etc/forwardx-tunnel-runtime /etc/forwardx-gost /etc/forwardx-tunnels /etc/forwardx/nginx /run/forwardx-agent /opt/forwardx-agent || true
+  # fwxm and its assets are shared with a panel installed on the same host.
+  if [ ! -s /etc/forwardx/manage/panel-kind ]; then
+    rm -rf /etc/forwardx/manage || true
+    rm -f /usr/local/bin/fwxm || true
+  fi
+  rmdir /etc/forwardx 2>/dev/null || true
+  rm -f /tmp/forwardx-pkg-baseline.* /tmp/forwardx-pkg-after.* /tmp/forwardx-pkg-seed.* /tmp/forwardx-mimic-install.* 2>/dev/null || true
 
   echo "[完成] Agent 已卸载"
 }

@@ -2114,6 +2114,26 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
       latestConfigRevision(),
     ]);
     const rules = await gateForwardRulesForRuntime(rawRules as any[]);
+    // Request-scoped reads: building one Agent's config visits the same hosts
+    // and groups from many tunnels, hops and rules. Read each once.
+    const heartbeatHosts = new Map<number, Promise<any>>();
+    const loadHeartbeatHost = (hostId: unknown) => {
+      const id = Number(hostId || 0);
+      if (!heartbeatHosts.has(id)) heartbeatHosts.set(id, id > 0 ? db.getHostById(id).then((row) => row || null) : Promise.resolve(null));
+      return heartbeatHosts.get(id)!;
+    };
+    const prefetchHostIds = [...new Set((hostTunnels as any[]).flatMap((tunnel: any) => [Number(tunnel.entryHostId || 0), Number(tunnel.exitHostId || 0)])
+      .filter((id) => id > 0 && id !== Number(host.id)))];
+    if (prefetchHostIds.length) {
+      const prefetched = db.getHostsByIds(prefetchHostIds).then((rows) => new Map(rows.map((row) => [Number(row.id), row])));
+      for (const id of prefetchHostIds) heartbeatHosts.set(id, prefetched.then((rows) => rows.get(id) || null));
+    }
+    const heartbeatGroups = new Map<number, Promise<any>>();
+    const loadHeartbeatGroup = (groupId: unknown) => {
+      const id = Number(groupId || 0);
+      if (!heartbeatGroups.has(id)) heartbeatGroups.set(id, id > 0 ? db.getForwardGroupById(id).then((row) => row || null) : Promise.resolve(null));
+      return heartbeatGroups.get(id)!;
+    };
     const actions: any[] = [];
     const dnsWatches = new Map<string, AgentDnsWatch>();
     const responseIssuedAt = Date.now();
@@ -2319,7 +2339,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
       const id = Number(hostId);
       if (!Number.isFinite(id) || id <= 0) return null;
       if (forwardChainHostById.has(id)) return forwardChainHostById.get(id);
-      const nextHost = await db.getHostById(id);
+      const nextHost = await loadHeartbeatHost(id);
       forwardChainHostById.set(id, nextHost || null);
       return nextHost || null;
     };
@@ -2327,7 +2347,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
       const id = Number(groupId);
       if (!Number.isFinite(id) || id <= 0) return null;
       if (forwardChainGroupById.has(id)) return forwardChainGroupById.get(id);
-      const group = await db.getForwardGroupById(id);
+      const group = await loadHeartbeatGroup(id);
       forwardChainGroupById.set(id, group || null);
       return group || null;
     };
@@ -2602,7 +2622,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
       if (Number.isFinite(primaryEntryHostId) && primaryEntryHostId > 0) entryHostIds.add(primaryEntryHostId);
       const entryGroupId = Number(tunnel?.entryGroupId || 0);
       if (entryGroupId > 0) {
-        const entryGroup = await db.getForwardGroupById(entryGroupId) as any;
+        const entryGroup = await loadHeartbeatGroup(entryGroupId) as any;
         if (entryGroup && runtimeBool(entryGroup.isEnabled) && String(entryGroup.groupMode || "") === "entry") {
           for (const member of entryGroup.members || []) {
             if (!member || !runtimeBool(member.isEnabled, true) || member.memberType !== "host") continue;
@@ -2717,7 +2737,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
       const groupById = new Map<number, any>();
       for (const rule of [...agentHostRules, ...agentAllRules] as any[]) {
         const groupId = Number(rule.forwardGroupId || 0);
-        if (groupId > 0 && !groupById.has(groupId)) groupById.set(groupId, await db.getForwardGroupById(groupId));
+        if (groupId > 0 && !groupById.has(groupId)) groupById.set(groupId, await loadHeartbeatGroup(groupId));
         const group = groupById.get(groupId);
         const chainHostIds = String(group?.groupMode) === "chain"
           ? (group.members || []).filter((m: any) => runtimeBool(m.isEnabled, true)).map((m: any) => Number(m.hostId)) : [];
@@ -3101,7 +3121,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
     const rateLimitUserIds = Array.from(new Set([...agentHostRules, ...agentAllRules]
       .map((rule: any) => Number(rule.userId))
       .filter((id: number) => Number.isFinite(id) && id > 0))) as number[];
-    const rateLimitUsers = await Promise.all(rateLimitUserIds.map((id) => db.getUserById(id)));
+    const rateLimitUsers = await db.getUsersByIds(rateLimitUserIds);
     const rateLimitUserById = new Map(rateLimitUsers.filter(Boolean).map((u: any) => [u.id, u]));
     const gostRateLimiters: any[] = [];
     const gostRateLimiterNames = new Set<string>();
@@ -3376,7 +3396,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
         addDnsWatch(dnsWatches, address, "tunnel-connect", Number(tunnel?.id || 0));
         return address;
       }
-      const exit = await db.getHostById(tunnel.exitHostId);
+      const exit = await loadHeartbeatHost(tunnel.exitHostId);
       const address = selectTunnelDialAddress(tunnel, exit);
       if (!address) return "";
       addDnsWatch(dnsWatches, address, "host-entry", Number((exit as any)?.id || tunnel?.exitHostId || 0));
@@ -3384,7 +3404,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
     };
     const reverseTunnelEntryAddress = async (tunnel: any) => {
       const configured = String(tunnel.reverseConnectHost || "").trim();
-      const address = configured || defaultTunnelHostAddress(await db.getHostById(Number(tunnel.entryHostId)));
+      const address = configured || defaultTunnelHostAddress(await loadHeartbeatHost(Number(tunnel.entryHostId)));
       addDnsWatch(dnsWatches, address, configured ? "tunnel-connect" : "host-entry",
         Number(configured ? tunnel.id : tunnel.entryHostId));
       return address;
@@ -3396,7 +3416,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
       if (!Number.isFinite(id) || id <= 0) return "";
       const cached = hostIngressAddressById.get(id);
       if (cached !== undefined) return cached;
-      const hopHost = await db.getHostById(id) as any;
+      const hopHost = await loadHeartbeatHost(id) as any;
       const addr = hopHost ? hostPublicAddress(hopHost) : "";
       hostIngressAddressById.set(id, addr);
       return addr;
@@ -3407,7 +3427,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
         addDnsWatch(dnsWatches, configured, "tunnel-hop-connect", Number((hop as any)?.id || 0));
         return configured;
       }
-      const hopHost = await db.getHostById(Number((hop as any)?.hostId)) as any;
+      const hopHost = await loadHeartbeatHost(Number((hop as any)?.hostId)) as any;
       const selected = selectTunnelHopDialAddress(hop, hopHost, tunnel);
       const privateAddress = String(hopHost?.tunnelEntryIp || "").trim();
       if (privateAddress && selected === privateAddress) {
@@ -3422,7 +3442,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
         addDnsWatch(dnsWatches, configured, "tunnel-exit-connect", Number((exitNode as any)?.id || 0));
         return configured;
       }
-      const exitHost = await db.getHostById(Number((exitNode as any)?.hostId)) as any;
+      const exitHost = await loadHeartbeatHost(Number((exitNode as any)?.hostId)) as any;
       const selected = selectTunnelHopDialAddress(exitNode, exitHost, tunnel);
       const privateAddress = String(exitHost?.tunnelEntryIp || "").trim();
       if (privateAddress && selected === privateAddress) {
@@ -3994,7 +4014,7 @@ agentRouter.post("/api/agent/heartbeat", async (req: Request, res: Response) => 
       if (!Number.isFinite(id) || id <= 0) return emptyProtocolPolicy;
       const cached = hostProtocolPolicyById.get(id);
       if (cached) return cached;
-      const entryHost = await db.getHostById(id);
+      const entryHost = await loadHeartbeatHost(id);
       const policy = entryHost ? protocolPolicyFromHost(entryHost) : emptyProtocolPolicy;
       hostProtocolPolicyById.set(id, policy);
       return policy;

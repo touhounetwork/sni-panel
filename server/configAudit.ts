@@ -93,7 +93,7 @@ export function currentConfigAuditContext() {
   return auditContext.getStore();
 }
 
-export async function recordConfigAuditEvent(input: {
+type ConfigAuditInput = {
   resourceType: AuditResourceType;
   resourceId: number;
   hostId?: number | null;
@@ -101,37 +101,71 @@ export async function recordConfigAuditEvent(input: {
   before?: any;
   after?: any;
   source?: string;
-}) {
+};
+
+/** The row for one event, or null when it records nothing (e.g. an empty update). */
+function configAuditRow(input: ConfigAuditInput) {
   const resourceId = Math.floor(Number(input.resourceId || 0));
-  if (resourceId <= 0) return 0;
+  if (resourceId <= 0) return null;
   const before = normalize(input.before ?? null, true, "redact");
   const after = normalize(input.after ?? null, true, "redact");
   const diff = buildDiff(input.before, input.after);
-  if (input.action === "update" && Object.keys(diff).length === 0) return 0;
+  if (input.action === "update" && Object.keys(diff).length === 0) return null;
   const context = currentConfigAuditContext();
+  return {
+    resourceType: input.resourceType,
+    resourceId,
+    hostId: Number(input.hostId || 0) > 0 ? Number(input.hostId) : null,
+    action: input.action,
+    source: input.source || context?.source || "system",
+    actorUserId: context?.actorUserId || null,
+    actorName: context?.actorName || null,
+    requestId: context?.requestId || null,
+    requestPath: context?.requestPath || null,
+    beforeJson: input.before === undefined ? null : stableJson(before),
+    afterJson: input.after === undefined ? null : stableJson(after),
+    diffJson: stableJson(diff),
+    configHash: hashConfig(input.after),
+  };
+}
+
+function invalidateHeartbeatPlansFor(rows: Array<{ action: string; hostId: number | null }>) {
+  const changed = rows.filter((row) => row.action !== "dispatch");
+  if (changed.some((row) => !row.hostId)) { invalidateAgentStableHeartbeatPlan(undefined); return; }
+  for (const hostId of new Set(changed.map((row) => Number(row.hostId)))) invalidateAgentStableHeartbeatPlan(hostId);
+}
+
+export async function recordConfigAuditEvent(input: ConfigAuditInput) {
+  const row = configAuditRow(input);
+  if (!row) return 0;
   try {
-    const revision = await insertAndGetId("config_audit_events", {
-      resourceType: input.resourceType,
-      resourceId,
-      hostId: Number(input.hostId || 0) > 0 ? Number(input.hostId) : null,
-      action: input.action,
-      source: input.source || context?.source || "system",
-      actorUserId: context?.actorUserId || null,
-      actorName: context?.actorName || null,
-      requestId: context?.requestId || null,
-      requestPath: context?.requestPath || null,
-      beforeJson: input.before === undefined ? null : stableJson(before),
-      afterJson: input.after === undefined ? null : stableJson(after),
-      diffJson: stableJson(diff),
-      configHash: hashConfig(input.after),
-    });
-    if (input.action !== "dispatch") {
-      const hostId = Number(input.hostId || 0);
-      invalidateAgentStableHeartbeatPlan(hostId > 0 ? hostId : undefined);
-    }
+    const revision = await insertAndGetId("config_audit_events", row);
+    invalidateHeartbeatPlansFor([row]);
     return revision;
   } catch (error) {
-    console.warn(`[ConfigAudit] write failed resource=${input.resourceType}:${resourceId}: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[ConfigAudit] write failed resource=${input.resourceType}:${row.resourceId}: ${error instanceof Error ? error.message : String(error)}`);
+    return 0;
+  }
+}
+
+/**
+ * Same per-resource events as recordConfigAuditEvent, written with multi-row
+ * INSERTs. Each resource keeps its own row, so per-resource revisions (e.g.
+ * the mimic lifecycle signature) behave exactly as with single writes.
+ */
+export async function recordConfigAuditEvents(inputs: ConfigAuditInput[]) {
+  const rows = inputs.map(configAuditRow).filter((row): row is NonNullable<typeof row> => !!row);
+  if (rows.length === 0) return 0;
+  const db = await getDb();
+  if (!db) return 0;
+  try {
+    for (let index = 0; index < rows.length; index += 50) {
+      await db.insert(configAuditEvents).values(rows.slice(index, index + 50) as any);
+    }
+    invalidateHeartbeatPlansFor(rows);
+    return rows.length;
+  } catch (error) {
+    console.warn(`[ConfigAudit] batch write failed events=${rows.length}: ${error instanceof Error ? error.message : String(error)}`);
     return 0;
   }
 }

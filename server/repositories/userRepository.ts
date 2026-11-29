@@ -46,6 +46,18 @@ export async function getUserById(id: number) {
   return r[0];
 }
 
+/** Batch form of getUserById for callers that need many users at once. */
+export async function getUsersByIds(ids: number[]) {
+  const unique = Array.from(new Set(ids.map(Number).filter((id) => Number.isInteger(id) && id > 0)));
+  const db = await getDb();
+  if (!db || unique.length === 0) return [];
+  const rows: Array<typeof users.$inferSelect> = [];
+  for (let index = 0; index < unique.length; index += 400) {
+    rows.push(...await db.select().from(users).where(inArray(users.id, unique.slice(index, index + 400))));
+  }
+  return rows;
+}
+
 export async function setUserSessionToken(
   userId: number,
   sessionKind: SessionKind,

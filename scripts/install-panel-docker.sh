@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# A terminal is usable only if it can actually be opened: /dev/tty keeps its
+# permissions even without a controlling terminal (cron, systemd, cloud-init).
+tty_usable() { { : < /dev/tty > /dev/tty; } 2>/dev/null; }
+
 ACTION="install"
 APP_DIR="${FORWARDX_DOCKER_DIR:-/opt/forwardx-docker}"
 PROJECT_NAME="${COMPOSE_PROJECT_NAME:-forwardx}"
@@ -145,7 +149,7 @@ confirm_yes() {
   local prompt="$1"
   local answer=""
 
-  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  if tty_usable; then
     printf "%s" "$prompt" > /dev/tty
     IFS= read -r answer < /dev/tty || answer=""
   else
@@ -333,7 +337,7 @@ json_escape() {
 read_secret() {
   local prompt="$1"
   local value=""
-  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  if tty_usable; then
     printf "%s" "$prompt" > /dev/tty
     stty -echo < /dev/tty 2>/dev/null || true
     IFS= read -r value < /dev/tty || value=""
@@ -371,7 +375,7 @@ read_database_config_json() {
     echo "[INFO] Database selection is skipped on reinstall. Use the existing administrator account, or fully uninstall and confirm data deletion before a clean install."
     return
   fi
-  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+  if ! tty_usable; then
     echo "[INFO] Non-interactive environment, database can be selected on first panel visit."
     return
   fi
@@ -758,6 +762,148 @@ install_time_sync() {
   fi
 }
 
+PANEL_DOCKER_OWNED_LIST="${PANEL_DOCKER_OWNED_LIST:-/var/lib/forwardx-panel/docker-owned.list}"
+# Docker files the uninstaller may delete, whatever the list says.
+DOCKER_OWNED_PATH_RE='^(/etc/apt/sources\.list\.d/docker\.list|/etc/apt/keyrings/docker\.(asc|gpg)|/etc/yum\.repos\.d/docker-ce\.repo|/var/lib/docker|/var/lib/containerd|/opt/containerd)$'
+# Packages that run the Docker engine; while one remains, its data stays.
+DOCKER_ENGINE_PKG_RE='(docker-ce|docker\.io|docker|moby-engine|containerd\.io|containerd)'
+# Data directories Docker/containerd create, some only on first start.
+DOCKER_DATA_DIRS="/var/lib/docker /var/lib/containerd /opt/containerd"
+
+# >>> panel ownership helpers (identical in install-panel-local.sh and install-panel-docker.sh)
+# Ownership lists: "pkg <apt|rpm|apk|pacman> <name>", "file <path>", "dir <path>",
+# plus component-specific lines. Uninstall offers to remove only these.
+# Shared system tools are never claimed, even when an install added them.
+PANEL_PROTECTED_PKG_RE='^(ca-certificates|curl|openssl|tar|xz|xz-utils|gnupg|gnupg2|apt-transport-https|iproute2?|procps(-ng)?|systemd|openrc|coreutils|python3.*|iptables.*|nftables|linux-image.*|linux-modules.*|kernel.*)$'
+
+panel_own() { # list, entry words...
+  local list="$1"; shift
+  mkdir -p "${list%/*}" 2>/dev/null || return 0
+  grep -qxF "$*" "$list" 2>/dev/null || printf "%s\n" "$*" >> "$list" 2>/dev/null || true
+  return 0
+}
+
+panel_pkg_snapshot() {
+  if command -v dpkg-query >/dev/null 2>&1; then
+    dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1 ~ /^.i/ {print "pkg apt " $2}'
+  elif command -v rpm >/dev/null 2>&1; then
+    rpm -qa --qf 'pkg rpm %{NAME}\n' 2>/dev/null
+  elif command -v apk >/dev/null 2>&1; then
+    apk info 2>/dev/null | sed 's/^/pkg apk /'
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Qq 2>/dev/null | sed 's/^/pkg pacman /'
+  fi | LC_ALL=C sort -u || true
+}
+
+# Records packages present now but not in the snapshot file, then deletes it.
+panel_record_new_packages() { # snapshot-file, list
+  local before="$1" list="$2" after kind manager name
+  [ -f "$before" ] || return 0
+  after="$(mktemp /tmp/forwardx-panel-pkgs.XXXXXX 2>/dev/null || true)"
+  if [ -n "$after" ]; then
+    panel_pkg_snapshot > "$after" 2>/dev/null || true
+    while read -r kind manager name; do
+      printf "%s\n" "$name" | grep -qE "$PANEL_PROTECTED_PKG_RE" || panel_own "$list" "$kind" "$manager" "$name"
+    done < <(LC_ALL=C comm -13 "$before" "$after")
+    rm -f "$after"
+  fi
+  rm -f "$before"
+}
+
+panel_package_installed() {
+  case "$1" in
+    apt) [ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$2" 2>/dev/null | cut -c2)" = "i" ] ;;
+    rpm) rpm -q "$2" >/dev/null 2>&1 ;;
+    apk) apk info -e "$2" >/dev/null 2>&1 ;;
+    pacman) pacman -Q "$2" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Owned packages still installed, one "manager name" per line.
+panel_owned_packages() { # list
+  local kind manager name
+  [ -f "$1" ] || return 0
+  while read -r kind manager name; do
+    [ "$kind" = "pkg" ] && [ -n "$name" ] || continue
+    printf "%s\n" "$name" | grep -qE "$PANEL_PROTECTED_PKG_RE" && continue
+    if panel_package_installed "$manager" "$name" < /dev/null; then printf "%s %s\n" "$manager" "$name"; fi
+  done < "$1"
+  return 0
+}
+
+# Packages whose purge would take nothing outside the owned set. Each one is
+# tried on its own when the whole set would remove other software.
+panel_safe_purge_set() {
+  local manager="$1"; shift
+  local owned=" $* " name removed
+  panel_removes_only_owned() {
+    case "$manager" in
+      apt) removed="$(apt-get -s -q purge "$@" < /dev/null 2>/dev/null | sed -n 's/^\(Purg\|Remv\) \([^ :]*\).*/\2/p')" || return 1 ;;
+      rpm) rpm -e --test "$@" < /dev/null >/dev/null 2>&1 || return 1; removed="$*" ;;
+      *) removed="$*" ;;
+    esac
+    for name in $removed; do case "$owned" in *" $name "*) ;; *) return 1 ;; esac; done
+  }
+  if panel_removes_only_owned "$@"; then printf "%s\n" "$@"; return; fi
+  for name in "$@"; do if panel_removes_only_owned "$name"; then printf "%s\n" "$name"; fi; done
+  return 0
+}
+
+# Purges the given "manager name" lines, keeping any package whose removal
+# would take other software with it. Tools never read stdin: it may hold the
+# caller's list, and must not eat answers typed for later prompts.
+panel_purge_packages() { # lines
+  local manager names targets kept b
+  for manager in apt rpm apk pacman; do
+    names="$(printf "%s\n" "$1" | awk -v m="$manager" '$1 == m {print $2}' | tr '\n' ' ')"
+    [ -n "${names// /}" ] || continue
+    # shellcheck disable=SC2086
+    targets="$(panel_safe_purge_set "$manager" $names | tr '\n' ' ')"
+    kept=0
+    for b in $names; do case " $targets " in *" $b "*) ;; *) kept=$((kept + 1)) ;; esac; done
+    if [ -n "${targets// /}" ]; then
+      echo "[INFO] Removing packages installed by ForwardX ($manager): $targets"
+      # shellcheck disable=SC2086
+      case "$manager" in
+        apt) DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get purge -y -q $targets < /dev/null >/dev/null 2>&1 || echo "[WARN] Package removal did not complete" ;;
+        rpm) rpm -e $targets < /dev/null >/dev/null 2>&1 || echo "[WARN] Package removal did not complete" ;;
+        apk) apk del --purge $targets < /dev/null >/dev/null 2>&1 || echo "[WARN] Package removal did not complete" ;;
+        pacman) pacman -Rns --noconfirm $targets < /dev/null >/dev/null 2>&1 || for b in $targets; do pacman -Rns --noconfirm "$b" < /dev/null >/dev/null 2>&1 || true; done ;;
+      esac
+    fi
+    if [ "$kept" -gt 0 ]; then echo "[INFO] Kept $kept package(s) other software still depends on"; fi
+  done
+  return 0
+}
+
+# Removes recorded files/dirs, but only paths matching the caller's pattern:
+# a damaged list can never make uninstall delete anything else.
+panel_remove_owned_paths() { # list, allowed-path ERE
+  local kind path rest
+  [ -f "$1" ] || return 0
+  while read -r kind path rest; do
+    case "$kind" in file|dir) ;; *) continue ;; esac
+    printf "%s\n" "$path" | grep -qE "$2" || continue
+    [ -e "$path" ] || continue
+    rm -rf -- "$path" && echo "[INFO] Removed $path"
+  done < "$1"
+  return 0
+}
+
+# Asks one question; Enter takes the default. Without a usable terminal the
+# default applies silently. Returns 0 for yes.
+panel_ask() { # prompt, default (Y|N)
+  local answer="" hint="[Y/n]"
+  [ "$2" = "Y" ] || hint="[y/N]"
+  if tty_usable; then
+    printf "%s %s " "$1" "$hint" > /dev/tty
+    IFS= read -r answer < /dev/tty || answer=""
+  fi
+  case "${answer:-$2}" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+# <<< panel ownership helpers
+
 install_docker() {
   if command -v docker >/dev/null 2>&1; then
     echo "[INFO] Docker is already installed, skip package manager update."
@@ -765,6 +911,18 @@ install_docker() {
     return
   fi
   install_base_deps
+  # Record what this install adds so uninstall can offer to remove exactly that.
+  local before="" path="" missing="" new_data=""
+  before="$(mktemp /tmp/forwardx-panel-pkgs.XXXXXX 2>/dev/null || true)"
+  if [ -n "$before" ]; then panel_pkg_snapshot > "$before" 2>/dev/null || true; fi
+  for path in /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.asc /etc/apt/keyrings/docker.gpg /etc/yum.repos.d/docker-ce.repo; do
+    [ -e "$path" ] || missing="$missing $path"
+  done
+  # A data directory that is absent or empty now holds nothing but what this
+  # Docker will write; claim it even though containerd may create it later.
+  for path in $DOCKER_DATA_DIRS; do
+    [ -n "$(ls -A "$path" 2>/dev/null)" ] || new_data="$new_data $path"
+  done
   if command -v apt-get >/dev/null 2>&1; then
     curl -fsSL https://get.docker.com | sh
     start_docker_service
@@ -784,6 +942,13 @@ install_docker() {
     pacman -Sy --noconfirm docker docker-compose
     start_docker_service
   fi
+  for path in $missing; do
+    if [ -e "$path" ]; then panel_own "$PANEL_DOCKER_OWNED_LIST" file "$path"; fi
+  done
+  if command -v docker >/dev/null 2>&1; then
+    for path in $new_data; do panel_own "$PANEL_DOCKER_OWNED_LIST" dir "$path"; done
+  fi
+  panel_record_new_packages "$before" "$PANEL_DOCKER_OWNED_LIST"
 }
 
 write_compose_file() {
@@ -939,8 +1104,13 @@ assert_target_image_ready() {
   echo "[INFO] Verified pulled image version: v$expected"
 }
 
+# Prints the version only. A failed exec can write its error to stdout, which
+# must count as "not readable yet" rather than as a (mismatched) version.
 running_panel_version() {
-  docker exec "$CONTAINER_NAME" node -p "require('/app/package.json').version"
+  local output=""
+  output="$(docker exec "$CONTAINER_NAME" node -p "require('/app/package.json').version" 2>/dev/null)" || return 1
+  [[ "$output" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || return 1
+  printf "%s\n" "$output"
 }
 
 assert_running_panel_ready() {
@@ -1116,6 +1286,19 @@ upgrade_panel() {
   echo "[INFO] Image: $image"
 }
 
+# fwxm is shared with an Agent on the same host: remove only the panel's part,
+# and the command itself once neither a panel nor an Agent remains.
+unregister_panel_management() {
+  local dir=/etc/forwardx/manage
+  rm -f "$dir/panel-kind" "$dir/panel-dir" "$dir/panel-service" "$dir/panel-container" "$dir/panel-project" "$dir/panel-proxy" \
+    "$dir/install-panel-local.sh" "$dir/install-panel-docker.sh" "$dir"/.panel-proxy.* || true
+  if [ ! -f /etc/forwardx/agent/config.json ] && [ ! -f /etc/forwardx-agent/config.json ]; then
+    rm -rf "$dir" || true
+    rm -f /usr/local/bin/fwxm /usr/local/bin/fwxm.new || true
+  fi
+  rmdir /etc/forwardx 2>/dev/null || true
+}
+
 uninstall_panel() {
   local volume_names=""
   local volume_name=""
@@ -1125,6 +1308,16 @@ uninstall_panel() {
   if ! confirm_yes "Confirm uninstall ForwardX Docker panel and delete deployment dir + data directory? [y/N] "; then
     echo "[INFO] Uninstall cancelled"
     return
+  fi
+  # Every question first; nothing is removed until all are answered.
+  local remove_docker="false" docker_packages="" others=0 docker_names=""
+  docker_packages="$(panel_owned_packages "$PANEL_DOCKER_OWNED_LIST")"
+  if [ -n "$docker_packages" ]; then
+    others="$(other_container_count)"
+    docker_names="$(printf "%s\n" "$docker_packages" | awk 'NF {print $2}' | tr '\n' ' ')"
+    if panel_ask "Remove Docker installed by ForwardX (packages: ${docker_names% }; also deletes its data in /var/lib/docker, /var/lib/containerd and /opt/containerd)? Other containers on this host: $others." "$([ "$others" = 0 ] && echo Y || echo N)"; then
+      remove_docker="true"
+    fi
   fi
   volume_names="$(uninstall_data_volume_names)"
   persist_uninstall_data_volume_names "$volume_names"
@@ -1153,8 +1346,63 @@ uninstall_panel() {
     return 1
   fi
   rm -rf "$APP_DIR"
+  unregister_panel_management
   echo "[INFO] External MySQL/PostgreSQL database contents, if configured, were not deleted."
+  if [ "$remove_docker" = "true" ]; then
+    remove_owned_docker "$docker_packages"
+  elif [ -n "$docker_packages" ]; then
+    print_docker_removal_hint "$others"
+  fi
+  rm -f "$PANEL_DOCKER_OWNED_LIST"
+  rmdir "${PANEL_DOCKER_OWNED_LIST%/*}" 2>/dev/null || true
   echo "[DONE] ForwardX Docker panel uninstalled"
+}
+
+# Containers not belonging to this panel (its own are removed by uninstall).
+# "unknown" when Docker cannot be asked; the question then defaults to No.
+other_container_count() {
+  local listing=""
+  listing="$(docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.project"}}' < /dev/null 2>/dev/null)" || { echo unknown; return 0; }
+  printf "%s\n" "$listing" | awk -F'|' -v name="$CONTAINER_NAME" -v project="$PROJECT_NAME" 'NF && $1 != name && $2 != project {n++} END {print n + 0}'
+}
+
+remove_owned_docker() { # "manager name" lines
+  local unit
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    for unit in docker.socket docker.service containerd.service; do systemctl stop "$unit" < /dev/null >/dev/null 2>&1 || true; done
+  else
+    for unit in docker containerd; do
+      if command -v rc-service >/dev/null 2>&1; then rc-service "$unit" stop < /dev/null >/dev/null 2>&1 || true
+      elif [ -x "/etc/init.d/$unit" ]; then "/etc/init.d/$unit" stop < /dev/null >/dev/null 2>&1 || true; fi
+    done
+  fi
+  panel_purge_packages "$1"
+  # Judged by the engine packages ForwardX installed, not by a dockerd on
+  # PATH: another Docker (snap, static binary) does not use this data.
+  if panel_owned_packages "$PANEL_DOCKER_OWNED_LIST" | awk '{print $2}' | grep -qxE "$DOCKER_ENGINE_PKG_RE"; then
+    echo "[INFO] Docker is still installed (other software depends on it); its data was kept"
+    return 0
+  fi
+  panel_remove_owned_paths "$PANEL_DOCKER_OWNED_LIST" "$DOCKER_OWNED_PATH_RE"
+}
+
+print_docker_removal_hint() { # other-container count
+  echo "[INFO] Docker was installed by ForwardX and has been kept (other containers on this host: ${1:-unknown})."
+  echo "[INFO] If nothing else needs it, remove it manually, for example:"
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "       apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras docker-model-plugin"
+    echo "       apt-get autoremove --purge -y"
+    echo "       rm -rf /var/lib/docker /var/lib/containerd /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.asc"
+  elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    echo "       $(command -v dnf >/dev/null 2>&1 && echo dnf || echo yum) remove -y docker docker-ce docker-ce-cli containerd.io docker-compose-plugin"
+    echo "       rm -rf /var/lib/docker /var/lib/containerd"
+  elif command -v apk >/dev/null 2>&1; then
+    echo "       apk del --purge docker docker-cli-compose && rm -rf /var/lib/docker"
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "       pacman -Rns --noconfirm docker docker-compose && rm -rf /var/lib/docker"
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "       zypper -n remove docker docker-compose && rm -rf /var/lib/docker"
+  fi
 }
 
 reset_admin_password() {
@@ -1175,7 +1423,7 @@ reset_admin_password() {
     echo "[ERROR] Password reset CLI is missing from the running container. Upgrade the panel image first."
     return 1
   fi
-  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
+  if ! tty_usable; then
     echo "[ERROR] reset-admin requires an interactive Docker terminal."
     return 1
   fi

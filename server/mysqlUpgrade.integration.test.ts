@@ -5,6 +5,21 @@ import mysql, { type RowDataPacket } from "mysql2/promise";
 import { MYSQL_COMPATIBILITY_FLAGS } from "./mysqlCompatibility";
 import "./databaseUpgrade.compatibility.integration.test";
 
+// MariaDB 11.6.2+ defaults to innodb_snapshot_isolation=ON: a locking read of a
+// row committed after this transaction's snapshot aborts with ER_CHECKREAD
+// instead of returning the newer row as MySQL does. Both refuse the stale write;
+// only the top-level save can replay it with a fresh snapshot.
+const isSnapshotConflict = (error: any) => {
+  for (let current = error; current; current = current.cause) {
+    if (current.code === "ER_CHECKREAD" || Number(current.errno) === 1020) return true;
+  }
+  return false;
+};
+const snapshotIsolationEnabled = async (admin: mysql.Connection) => {
+  const [[row]] = await admin.query<RowDataPacket[]>("SELECT COALESCE(@@innodb_snapshot_isolation, 0) AS isolation").catch(() => [[{ isolation: 0 }]] as any);
+  return Number(row?.isolation) === 1;
+};
+
 // Opt-in only. Never migrate or clear the database named in the supplied URL:
 // all work happens in a unique test database created and dropped by this test.
 test("real MySQL upgrades legacy fields without altering business data and cleans a backlog in bounded passes", {
@@ -117,6 +132,7 @@ test("real MySQL personal-group writes use committed groups after an older repea
     await runtime.connectDatabase({ type: "mysql", mysql: { ...connection, database } });
     const pool = runtime.getPool()!;
     await ensureDatabaseSchema(pool);
+    const snapshotIsolation = await snapshotIsolationEnabled(admin);
     await runtime.insertAndGetId("users", { id: 1, username: "groups-owner", password: "test-hash" });
     await runtime.insertAndGetId("hosts", { id: 1, userId: 1, name: "groups-host", ip: "192.0.2.10" });
     // Both actors must use RR even if the supplied server has another default.
@@ -165,7 +181,12 @@ test("real MySQL personal-group writes use committed groups after an older repea
         assert.notEqual(connections[0], connections[1], "the deletion must commit on a second connection while the writer's transaction remains open");
       } finally { resumeWriter(); }
       const outcome = await writer;
-      if (scenario === "create" || scenario === "batch") {
+      if (snapshotIsolation && !outcome.ok && isSnapshotConflict(outcome.error)) {
+        // MariaDB refuses the stale transaction outright; nothing may be written.
+        assert.equal((await runtime.queryRaw("SELECT id FROM forward_rules WHERE name IN (?, ?)", [`${scenario}-first`, `${scenario}-new`])).length, 0, `${scenario}: the refused write must roll back completely`);
+        const memberships = await runtime.queryRaw<{ groupId: number }>("SELECT groupId FROM rule_group_members WHERE ruleId = ? ORDER BY groupId", [existing]);
+        assert.deepEqual(memberships.map(row => Number(row.groupId)), [], `${scenario}: only the committed deletion remains`);
+      } else if (scenario === "create" || scenario === "batch") {
         assert.equal(outcome.ok, false, `${scenario}: a deleted group must reject the complete write`);
         if (!outcome.ok) assert.equal(outcome.error.code, "NOT_FOUND");
         assert.equal((await runtime.queryRaw("SELECT id FROM forward_rules WHERE name IN (?, ?)", [`${scenario}-first`, `${scenario}-new`])).length, 0, "the outer transaction must also roll back earlier batch items");
@@ -260,9 +281,12 @@ test("real MySQL personal-group transactions recover from cross-owner empty-rang
     // not try to edit the rolled-back ID retained in a previous callback closure.
     await pool.query("CREATE TABLE retry_once (userId INT PRIMARY KEY) ENGINE=MEMORY");
     await pool.query(`CREATE TRIGGER reject_first_membership BEFORE INSERT ON rule_group_members FOR EACH ROW BEGIN
-      IF (SELECT name FROM rule_groups WHERE id = NEW.groupId) = 'with-member' THEN
-        INSERT IGNORE INTO retry_once (userId) VALUES (NEW.userId);
-        IF ROW_COUNT() = 1 THEN SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'after-group-insert-deadlock'; END IF;
+      -- Fire once per user. Not ROW_COUNT(): MariaDB keeps the previous
+      -- statement's count when INSERT IGNORE skips a duplicate.
+      IF (SELECT name FROM rule_groups WHERE id = NEW.groupId) = 'with-member'
+        AND NOT EXISTS (SELECT 1 FROM retry_once WHERE userId = NEW.userId) THEN
+        INSERT INTO retry_once (userId) VALUES (NEW.userId);
+        SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, MESSAGE_TEXT = 'after-group-insert-deadlock';
       END IF;
     END`);
     const withMember = await groups.savePersonalRuleGroup(1, "with-member", undefined, { addRuleIds: [1], removeRuleIds: [] });
@@ -339,17 +363,23 @@ test("real MySQL inventory enforces current capacity after stale snapshots and s
         return createRule(userId, 20000 + index);
       })));
     };
+    const snapshotIsolation = await snapshotIsolationEnabled(admin);
+    // Inside a caller's stale transaction MariaDB may refuse the loser outright.
+    const assertRejected = (reason: unknown, expected: RegExp) => {
+      if (snapshotIsolation && isSnapshotConflict(reason)) return;
+      assert.match(String(reason), expected);
+    };
     const buyers = await compete([1, 2]);
     assert.equal(buyers.filter(result => result.status === "fulfilled").length, 1);
     const rejected = buyers.find(result => result.status === "rejected");
-    assert.match(String(rejected?.reason), /库存/);
+    assertRejected(rejected?.reason, /库存/);
     assert.equal((await stock.getTrafficStockUsage()).get(configId), 1);
     const winner = buyers.find(result => result.status === "fulfilled")!;
     const owner = Number((await rules.getForwardRuleById(winner.value))!.userId);
     await runtime.executeRaw("UPDATE traffic_billing_configs SET stockLimit = 0 WHERE id = ?", [configId]);
     const sameOwner = await compete([owner, owner]);
     assert.equal(sameOwner.filter(result => result.status === "fulfilled").length, 1);
-    assert.match(String(sameOwner.find(result => result.status === "rejected")?.reason), /单用户规则上限/);
+    assertRejected(sameOwner.find(result => result.status === "rejected")?.reason, /单用户规则上限/);
     assert.equal((await stock.getTrafficRuleUsageForUser(owner)).get(configId), 2);
     const otherOwner = owner === 1 ? 2 : 1;
     await runtime.executeRaw("UPDATE traffic_billing_configs SET stockLimit = 1 WHERE id = ?", [configId]);
@@ -374,6 +404,19 @@ test("real MySQL inventory enforces current capacity after stale snapshots and s
     const pending = orders.find(result => result.status === "fulfilled")!.value!;
     await Promise.all([billing.updatePaymentOrder(pending.outTradeNo, { status: "cancelled" }), billing.updatePaymentOrder(pending.outTradeNo, { status: "expired" })]);
     assert.equal(Number((await billing.getSubscriptionPlanById(planId))!.stockUsed), 0);
+
+    // Top-level saves (as the rules API calls them) replay MariaDB snapshot
+    // conflicts, so the loser always sees the real limit, never the raw
+    // "Record has changed since last read" error.
+    const topLevelConfig = await runtime.insertAndGetId("hosts", { id: 2, name: "stock-host-2", ip: "192.0.2.2", userId: 1 });
+    const topConfigId = await runtime.insertAndGetId("traffic_billing_configs", { resourceType: "host", resourceId: topLevelConfig, enabled: true, stockLimit: 1, maxRulesPerUser: 2 });
+    for (let round = 0; round < 8; round++) {
+      await runtime.executeRaw("DELETE FROM forward_rules WHERE hostId = ?", [topLevelConfig]);
+      const direct = await Promise.allSettled([1, 2].map((userId, index) => rules.createForwardRule({ hostId: topLevelConfig, userId, name: "top-level-stock", forwardType: "realm", protocol: "tcp", sourcePort: 21000 + round * 2 + index, targetIp: "198.51.100.1", targetPort: 443, isEnabled: false })));
+      assert.equal(direct.filter(result => result.status === "fulfilled").length, 1, `round ${round}: exactly one top-level buyer wins`);
+      assert.match(String(direct.find(result => result.status === "rejected")?.reason), /库存/, `round ${round}: the loser sees the stock limit`);
+      assert.equal((await stock.getTrafficStockUsage()).get(topConfigId), 1);
+    }
   } finally {
     await runtime.closeDatabase();
     if (created) await admin.query(`DROP DATABASE \`${database}\``);

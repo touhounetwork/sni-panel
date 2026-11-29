@@ -12,17 +12,25 @@ const warnings = new Map<string, { admin: RulePortWarning; user: RulePortWarning
 const MAX_WARNINGS = 20_000;
 
 export function getRulePortWarnings(ruleId: number, admin: boolean) {
+  if (warnings.size === 0) return [];
   const prefix = `${ruleId}:`;
   return Array.from(warnings.entries())
     .filter(([key]) => key.startsWith(prefix))
     .map(([, entry]) => admin ? entry.admin : entry.user);
 }
 
+function ruleHasPortWarnings(rule: any) {
+  return [true, 1, "1"].includes(rule.isEnabled) && ![true, 1, "1"].includes(rule.pendingDelete)
+    && !normalizeSniValue(rule.sni) && (rule.forwardType === "iptables" || rule.forwardType === "nftables");
+}
+
 export async function refreshRulePortWarningsForHost(hostId: number, manifestEntries?: PortRuleEntry[]) {
   const snapshot = getPortOccupancy(hostId);
-  const [rules, entries] = await Promise.all([
-    db.getForwardRulesForAgent(hostId) as Promise<any[]>, manifestEntries ?? getPortRuleEntriesForHost(hostId),
-  ]);
+  const rules = await db.getForwardRulesForAgent(hostId) as any[];
+  // Only kernel-forwarded ordinary rules can carry warnings. Without any, skip
+  // the port manifest (the costly part on hosts full of SNI or GOST rules);
+  // the cleanup below still drops this host's stale warnings.
+  const entries = manifestEntries ?? (rules.some(ruleHasPortWarnings) ? await getPortRuleEntriesForHost(hostId) : []);
   const portsByRule = new Map<number, number[]>();
   for (const entry of entries) {
     if (entry.forwardType !== "iptables" && entry.forwardType !== "nftables") continue;
@@ -32,10 +40,7 @@ export async function refreshRulePortWarningsForHost(hostId: number, manifestEnt
   }
   const activeKeys = new Set<string>();
   for (const rule of rules) {
-    if (![true, 1, "1"].includes(rule.isEnabled) ||
-        [true, 1, "1"].includes(rule.pendingDelete) ||
-        !!normalizeSniValue(rule.sni) ||
-        (rule.forwardType !== "iptables" && rule.forwardType !== "nftables")) continue;
+    if (!ruleHasPortWarnings(rule)) continue;
     for (const port of portsByRule.get(Number(rule.id)) || []) {
       const ruleId = Number(rule.forwardGroupRuleId || rule.id);
       const key = `${ruleId}:${hostId}:${port}:${rule.protocol}`;

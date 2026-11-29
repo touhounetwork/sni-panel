@@ -10,8 +10,9 @@ function enabled(value: unknown) { return value === true || value === 1 || value
 
 // A direct entry can share its listener across resources. Read all current
 // routes on that host, so a report for one resource cannot confirm the rest.
-export async function getDirectSniReadyPorts(hostId: number): Promise<Set<number>> {
-  const rows = await gateForwardRulesForRuntime(await db.getForwardRulesForAgent(hostId));
+/** `gatedAgentRules`: this host's already gated Agent rules, when the caller has them. */
+export async function getDirectSniReadyPorts(hostId: number, gatedAgentRules?: any[]): Promise<Set<number>> {
+  const rows = gatedAgentRules ?? await gateForwardRulesForRuntime(await db.getForwardRulesForAgent(hostId));
   const candidates = rows.filter(rule => normalizeSniValue(rule.sni) && enabled(rule.isEnabled)
     && !enabled(rule.pendingDelete) && !enabled(rule.isForwardGroupTemplate));
   const database = await db.getDb();

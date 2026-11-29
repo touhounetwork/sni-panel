@@ -821,12 +821,9 @@ function verifyStripeSignature(raw: string, header: string | undefined, secret: 
 }
 
 export async function expireStalePendingOrders() {
-  const orders = await db.listPaymentOrdersForMaintenance(["pending"], 10000);
-  const now = Date.now();
-  for (const order of orders) {
-    if (order.status === "pending" && order.expiresAt && new Date(order.expiresAt).getTime() <= now) {
-      await closePaymentOrderAndReleaseDiscount(order.outTradeNo, "expired");
-    }
+  // Only already expired orders, not every pending one sorted each minute.
+  for (const outTradeNo of await db.listExpiredPendingPaymentOrderIds(new Date())) {
+    await closePaymentOrderAndReleaseDiscount(outTradeNo, "expired");
   }
 }
 
@@ -965,14 +962,14 @@ async function finalizePaidOrder(outTradeNo: string) {
 }
 
 export async function recoverStaleProcessingPaymentOrders() {
-  const orders = await db.listPaymentOrdersForMaintenance(["paid", "processing"], 1000);
   const staleBefore = new Date(Date.now() - PROCESSING_STALE_MS);
+  const orders = await db.listPaymentOrdersNeedingRecovery(staleBefore, 1000);
   for (const order of orders as any[]) {
     if (order.status === "paid") {
       try { await finalizePaidOrder(order.outTradeNo); } catch { /* Persisted and logged by finalization. */ }
       continue;
     }
-    if (!order.updatedAt || new Date(order.updatedAt).getTime() >= staleBefore.getTime()) continue;
+    // The query already selected stale processing orders; the reset rechecks atomically.
     if (await db.resetStaleProcessingPaymentOrder(order.outTradeNo, staleBefore)) {
       try { await finalizePaidOrder(order.outTradeNo); } catch (error) {
         appendPanelLog("error", `[Payment] processing recovery failed order=${order.outTradeNo}: ${error instanceof Error ? error.message : String(error)}`);

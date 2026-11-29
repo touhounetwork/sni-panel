@@ -1,7 +1,7 @@
+import { refreshUserRuleAgents } from "./userRuleAgentRefresh";
 import { settleAffiliateCommissions } from "./repositories/affiliateRepository";
 import * as db from "./db";
 import { LATENCY_HISTORY_HOURS } from "../shared/latencyHistory";
-import { pushAgentRefresh } from "./agentEvents";
 import { reconcileRuleLimits } from "./ruleLimits";
 import { appendPanelLog } from "./_core/panelLogger";
 import { parseSelfTestMeta } from "./agentRouteUtils";
@@ -53,38 +53,6 @@ function timeoutSecondsForForwardTest(test: TimedOutForwardTest) {
 
 let hostStatusPrimePromise: Promise<void> | null = null;
 
-async function refreshUserRuleAgents(userId: number, reason: string) {
-  const rules = await db.getForwardRulesForUserSync(userId);
-  const hostIds = new Set<number>();
-  const tunnelIds = new Set<number>();
-  for (const rule of rules as any[]) {
-    if (rule.hostId) hostIds.add(Number(rule.hostId));
-    if (rule.tunnelId) tunnelIds.add(Number(rule.tunnelId));
-  }
-  for (const tunnelId of tunnelIds) {
-    const tunnel = await db.getTunnelById(tunnelId);
-    if (!tunnel) continue;
-    await db.updateTunnel(tunnelId, { isRunning: false } as any);
-    let entryHostIds = [Number(tunnel.entryHostId)].filter((hostId) => Number.isFinite(hostId) && hostId > 0);
-    const entryGroupId = Number((tunnel as any).entryGroupId || 0);
-    if (entryGroupId > 0) {
-      const entryGroup = await db.getForwardGroupById(entryGroupId) as any;
-      const entryMembers = entryGroup && entryGroup.isEnabled && String(entryGroup.groupMode || "") === "entry"
-        ? (entryGroup.members || [])
-        : [];
-      const groupHostIds = entryMembers
-        .filter((member: any) => member && member.isEnabled !== false && member.memberType === "host")
-        .map((member: any) => Number(member.hostId))
-        .filter((hostId: number) => Number.isFinite(hostId) && hostId > 0);
-      if (groupHostIds.length > 0) entryHostIds = groupHostIds;
-    }
-    for (const entryHostId of entryHostIds) hostIds.add(entryHostId);
-    hostIds.add(Number(tunnel.exitHostId));
-  }
-  for (const hostId of hostIds) {
-    if (hostId > 0) pushAgentRefresh(hostId, reason);
-  }
-}
 
 async function runMonthlyTrafficReset() {
   try {
@@ -408,6 +376,25 @@ async function runTelegramReminders() {
     const users = await db.getUserTrafficSummaries();
     const usersById = new Map((users as any[]).map((user) => [Number(user.id), user]));
     const now = Date.now();
+    // Read every candidate "already sent today" marker in one query instead
+    // of one per user and host; markers written during this run are tracked.
+    const candidateKeys: string[] = [];
+    for (const user of users as any[]) {
+      if (user.expiresAt) {
+        const daysLeft = Math.ceil((new Date(user.expiresAt).getTime() - now) / (24 * 60 * 60 * 1000));
+        candidateKeys.push(dayKey(`telegramReminder:expiry:${daysLeft}`, user.id));
+      }
+      candidateKeys.push(dayKey("telegramReminder:traffic", user.id));
+    }
+    for (const host of hostTrafficAlertHosts as any[]) candidateKeys.push(dayKey(`telegramReminder:hostTraffic:${host.id}`, Number(host.userId)));
+    for (const host of hostRenewalReminderHosts as any[]) {
+      const stoppedAt = new Date(host.stoppedAt).getTime();
+      if (!Number.isFinite(stoppedAt)) continue;
+      const daysLeft = Math.ceil((stoppedAt - now) / (24 * 60 * 60 * 1000));
+      candidateKeys.push(dayKey(`telegramReminder:hostRenewal:${host.id}:${Math.floor(stoppedAt / 1000)}:${daysLeft}`, Number(host.userId)));
+    }
+    const sentMarkers = await db.getSettings(candidateKeys);
+    const reminderSent = async (key: string): Promise<boolean> => Object.hasOwn(sentMarkers, key) ? !!sentMarkers[key] : !!(await db.getSetting(key));
 
     for (const user of users as any[]) {
       if (user.accountEnabled === false) continue;
@@ -417,7 +404,7 @@ async function runTelegramReminders() {
         const expiresAt = new Date(user.expiresAt).getTime();
         const daysLeft = Math.ceil((expiresAt - now) / (24 * 60 * 60 * 1000));
         const key = dayKey(`telegramReminder:expiry:${daysLeft}`, user.id);
-        if (daysLeft >= 0 && daysLeft <= 3 && !(await db.getSetting(key))) {
+        if (daysLeft >= 0 && daysLeft <= 3 && !(await reminderSent(key))) {
           await sendUserNotification(
             user,
             [
@@ -437,7 +424,7 @@ async function runTelegramReminders() {
         const limit = Number(user.trafficLimit || 0);
         const leftPercent = Math.max(0, Math.round(((limit - used) / limit) * 100));
         const key = dayKey("telegramReminder:traffic", user.id);
-        if (leftPercent <= trafficReminderThreshold && !(await db.getSetting(key))) {
+        if (leftPercent <= trafficReminderThreshold && !(await reminderSent(key))) {
           await sendUserNotification(
             user,
             [
@@ -470,7 +457,7 @@ async function runTelegramReminders() {
         const leftPercent = Math.max(0, Math.round(((limit - used) / limit) * 100));
         const hostTrafficReminderThreshold = Math.min(99, Math.max(1, Math.floor(Number(host.trafficAlertThresholdPercent || 20))));
         const key = dayKey(`telegramReminder:hostTraffic:${host.id}`, owner.id);
-        if (leftPercent <= hostTrafficReminderThreshold && !(await db.getSetting(key))) {
+        if (leftPercent <= hostTrafficReminderThreshold && !(await reminderSent(key))) {
           await sendUserNotification(
             owner,
             [
@@ -501,7 +488,7 @@ async function runTelegramReminders() {
       // configured reminder again for the new billing period.
       const expiryKey = Math.floor(stoppedAt / 1000);
       const key = dayKey(`telegramReminder:hostRenewal:${host.id}:${expiryKey}:${daysLeft}`, owner.id);
-      if (await db.getSetting(key)) continue;
+      if (await reminderSent(key)) continue;
       await sendUserNotification(
         owner,
         [

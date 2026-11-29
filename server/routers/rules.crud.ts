@@ -7,6 +7,7 @@ import { ruleLimitInputShape, ruleLimitPatch, hasRuleLimitInput, validateRuleLim
 import { assertRuleWritable, isAdminManagedRule } from "../../shared/ruleLimits";
 import { reconcileRuleLimits } from "../ruleLimits";
 import * as db from "../db";
+import type { HostPortUsageCheck } from "../repositories/tunnelRepository";
 import { pushAgentRefresh, withAgentRefreshBatch } from "../agentEvents";
 import { refreshRulePortWarningsForHost } from "../rulePortOccupancy";
 import { forwardTypeSchema } from "./schemas";
@@ -367,12 +368,15 @@ async function prepareForwardGroupRuntimePorts(options: {
   ownerRuleIds?: number[];
   currentSplitterPort?: unknown;
   reservations: HostPortReservation[];
+  /** The reservations already checked every entry host with the same exclusions. */
+  entryPortsVerified?: boolean;
 }): Promise<ForwardGroupRuntimePortPreparation> {
   const ownerRuleIds = normalizePositiveIds(options.ownerRuleIds);
   const group = await db.validateForwardGroupRuleConfig(options.groupId, {
     sourcePort: options.sourcePort,
     protocol: options.protocol,
     excludeTemplateRuleId: options.excludeTemplateRuleId,
+    entryPortsVerified: !!options.entryPortsVerified && !options.excludeTemplateRuleId,
     portUsageIgnoreRuleIds: options.sni ? options.sniEntryPortValidation.portUsageIgnoreRuleIds : [],
   });
   const isForwardChain = group.groupMode === "chain";
@@ -1692,24 +1696,24 @@ async function createForwardRuleForContext(
       const entryHostIds = await db.getForwardGroupRuleEntryHostIds(forwardGroupId);
       if (normalizedSni) await assertSniEntryAgentVersions(entryHostIds, forwardGroupId);
       let sniEntryPortValidation: SniEntryPortValidation | null = null;
-      const reserveEntryPortFor = async (
-        port: number,
-        isUnavailable: (hostId: number, candidate: number) => Promise<boolean>,
-      ) => {
+      let entryPortsVerified = false;
+      // Reserve every entrance in memory first, then judge all of them from one
+      // port-usage read instead of one full check per entrance.
+      const reserveEntryPortFor = async (port: number, check: HostPortUsageCheck) => {
         const reservations: HostPortReservation[] = [];
         try {
           for (const entryHostId of entryHostIds) {
-            const reservation = await reserveSpecificHostPort({
-              hostId: entryHostId,
-              port,
-              protocol: ruleProtocol,
-              isUsed: (candidate) => isUnavailable(entryHostId, candidate),
-            });
+            const reservation = await reserveSpecificHostPort({ hostId: entryHostId, port, protocol: ruleProtocol });
             if (!reservation) {
               releaseHostPortReservations(reservations);
               return null;
             }
             reservations.push(reservation);
+          }
+          const usage = await db.loadHostPortUsage(entryHostIds, [port]);
+          if (entryHostIds.some((entryHostId) => db.hostPortUsedIn(usage, entryHostId, port, check))) {
+            releaseHostPortReservations(reservations);
+            return null;
           }
           return reservations;
         } catch (error) {
@@ -1717,14 +1721,12 @@ async function createForwardRuleForContext(
           throw error;
         }
       };
-      const reserveEntryPortForAllocation = (port: number) => reserveEntryPortFor(
-        port,
-        (entryHostId, candidate) => db.isHostPortUnavailableForAllocation(entryHostId, candidate, undefined, ruleProtocol),
-      );
-      const reserveEntryPortForExplicitUse = (port: number) => reserveEntryPortFor(
-        port,
-        (entryHostId, candidate) => db.isHostPortUnavailableForExplicitUse(entryHostId, candidate, undefined, ruleProtocol),
-      );
+      const reserveEntryPortForAllocation = (port: number) => reserveEntryPortFor(port, {});
+      // Same strictness as validateForwardGroupRuleConfig (exit ports count), so
+      // the reservation is the entry-port check and is not repeated there.
+      const reserveEntryPortForExplicitUse = (port: number, ignoreRuleIds: number[] = []) => reserveEntryPortFor(port, {
+        excludeRuleIds: ignoreRuleIds, excludeRuleExitPorts: false,
+      });
       if (randomSourcePort) {
         const unavailablePorts = new Set([...entryHostIds.flatMap((hostId) => reservedHostPorts(hostId, ruleProtocol)), ...(options.allocatedPorts || [])]);
         for (let attempt = 0; attempt < 256; attempt += 1) {
@@ -1751,14 +1753,13 @@ async function createForwardRuleForContext(
           entryHostIds,
           sni: normalizedSni,
         });
-        const reservations = normalizedSni
-          ? await reserveEntryPortFor(
-            sourcePort,
-            (entryHostId, candidate) => db.isHostPortUnavailableForExplicitUse(entryHostId, candidate, sniEntryPortValidation?.portUsageIgnoreRuleIds || [], ruleProtocol),
-          )
-          : await reserveEntryPortForExplicitUse(sourcePort);
+        const reservations = await reserveEntryPortForExplicitUse(
+          sourcePort,
+          normalizedSni ? sniEntryPortValidation.portUsageIgnoreRuleIds : [],
+        );
         if (!reservations) throw new Error(`入口 Agent 端口 ${sourcePort} 已被占用或正在分配`);
         groupReservations.push(...reservations);
+        entryPortsVerified = true;
       }
       sniEntryPortValidation = sniEntryPortValidation || await validateSniEntryPortUse({
         groupId: forwardGroupId,
@@ -1773,6 +1774,7 @@ async function createForwardRuleForContext(
         sni: normalizedSni,
         sniEntryPortValidation,
         reservations: groupReservations,
+        entryPortsVerified,
       });
       const { group, isForwardChain, isPortGroup, sniSplitterPort } = preparedGroupRuntime;
       if (ownerContext.user.role !== "admin") {
@@ -1882,7 +1884,7 @@ async function createForwardRuleForContext(
       await quotaReservation?.release();
       quotaReservation = null;
       if (!options.batch) await afterSniRuleWrite(() => db.runForwardGroupFailover(forwardGroupId, { skipRuleSync: true }));
-      if (!options.batch) for (const entryHostId of entryHostIds) await refreshRulePortWarningsForHost(entryHostId);
+      if (!options.batch) await Promise.all(entryHostIds.map((entryHostId: number) => refreshRulePortWarningsForHost(entryHostId)));
       // Templates do not yet have member listeners. Hold ordinary entry ports
       // until all candidates are checked, then release before the final sync.
       if (options.entryReservations && !normalizedSni && input.isEnabled !== false) {
@@ -1990,7 +1992,7 @@ async function createRuleBatchForContext(ctx: CreateRuleContext, input: { rules:
         });
       }
       await afterSave(async () => {
-        for (const hostId of entryHosts) if (hostId > 0) await refreshRulePortWarningsForHost(hostId);
+        await Promise.all(entryHosts.filter((hostId: number) => hostId > 0).map((hostId: number) => refreshRulePortWarningsForHost(hostId)));
       });
       return { results };
     }), { includePlain: true });
@@ -2210,14 +2212,29 @@ export const crudRulesRouter = router({
         excludeRuleIds: number[],
       ) => {
         const hostIds = await db.getForwardGroupRuleEntryHostIds(groupId);
-        const outcomes = await Promise.allSettled(hostIds.map((hostId) => (
-          reserveRulePort(hostId, port, protocol, excludeRuleIds)
-        )));
-        const failed = outcomes.find((outcome) => outcome.status === "rejected") as PromiseRejectedResult | undefined;
-        if (failed) throw failed.reason;
-        if (outcomes.some((outcome) => outcome.status === "fulfilled" && !outcome.value)) {
+        // Reserve in memory first, then judge every entrance from one usage read.
+        const reserved: HostPortReservation[] = [];
+        let blocked = false;
+        for (const hostId of hostIds) {
+          const held = heldReservations.find((reservation) => (
+            reservation.hostId === Number(hostId) && reservation.port === Number(port) && reservation.protocol === protocol
+          ));
+          if (held) continue;
+          const reservation = await reserveSpecificHostPort({ hostId, port, protocol });
+          if (!reservation) { blocked = true; break; }
+          reserved.push(reservation);
+        }
+        if (!blocked && reserved.length) {
+          const usage = await db.loadHostPortUsage(reserved.map((reservation) => reservation.hostId), [port]);
+          blocked = reserved.some((reservation) => db.hostPortUsedIn(usage, reservation.hostId, port, {
+            excludeRuleIds: Array.isArray(excludeRuleIds) ? excludeRuleIds : [excludeRuleIds], excludeRuleExitPorts: false,
+          }));
+        }
+        if (blocked) {
+          releaseHostPortReservations(reserved);
           throw new Error(`Port ${port} is already used or being allocated on a forward-group entry host`);
         }
+        heldReservations.push(...reserved);
       };
       try {
       const rule = await db.getForwardRuleById(input.id);
@@ -2375,10 +2392,11 @@ export const crudRulesRouter = router({
         const previousHosts = (rule as any).isForwardGroupTemplate && Number(rule.forwardGroupId) > 0
           ? await db.getForwardGroupRuleEntryHostIds(Number(rule.forwardGroupId)) : [Number(rule.hostId)];
         const nextGroupId = Number(input.forwardGroupId ?? rule.forwardGroupId ?? 0);
-        const nextHosts = nextGroupId ? await db.getForwardGroupRuleEntryHostIds(nextGroupId) : [Number(input.hostId ?? rule.hostId)];
-        for (const hostId of new Set([...previousHosts, ...nextHosts])) {
-          if (hostId > 0) await refreshRulePortWarningsForHost(hostId);
-        }
+        const nextHosts = !nextGroupId ? [Number(input.hostId ?? rule.hostId)]
+          : (rule as any).isForwardGroupTemplate && nextGroupId === Number(rule.forwardGroupId) ? previousHosts
+            : await db.getForwardGroupRuleEntryHostIds(nextGroupId);
+        await Promise.all([...new Set([...previousHosts, ...nextHosts])].filter((hostId) => hostId > 0)
+          .map((hostId) => refreshRulePortWarningsForHost(hostId)));
       };
 
       if ((rule as any).isForwardGroupTemplate) {

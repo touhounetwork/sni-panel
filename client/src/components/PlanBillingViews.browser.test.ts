@@ -220,7 +220,15 @@ test("browser: real Plans page and embedded metered manager preserve both views 
       await stock("Edited Plan", 2, 8);
       assert.equal(await evaluate("document.documentElement.scrollWidth<=innerWidth+1"), true, "cards fit the viewport");
 
-      await click(`Array.from(document.querySelectorAll('button')).find(el=>el.textContent.trim()===${translated("按量计费资源")})`);
+      // Narrow layouts fold the section tabs into a select when the labels do
+      // not fit (English at 390px); the tab row is then only a hidden measurer.
+      const sectionSelect = "Array.from(document.querySelectorAll('[role=combobox]')).find(el=>el.offsetParent && el.textContent.trim()===window.qa.t('订阅套餐'))";
+      if (await evaluate(`!!${sectionSelect}`)) {
+        await click(sectionSelect);
+        await click(`Array.from(document.querySelectorAll('[role=option]')).find(el=>el.textContent.trim()===${translated("按量计费资源")})`);
+      } else {
+        await click(`Array.from(document.querySelectorAll('button')).find(el=>el.textContent.trim()===${translated("按量计费资源")})`);
+      }
       await until("document.querySelectorAll('table tbody tr').length===3");
       await stock("Alpha Meter", 2, 9); await stock("Beta Meter", 0, 0);
       await edit("Alpha Meter", "编辑计费资源"); await until("!!document.querySelector('#billing-config-name')");

@@ -13,6 +13,23 @@ if [[ ! "$DISCOVERY_KEY" =~ ^[a-f0-9]{64}$ ]]; then echo '[错误] 自动发现�
 case "$PANEL_URL" in http://*|https://*) ;; *) echo '[错误] 面板地址无效'; exit 1 ;; esac
 shift
 fwx_agent_proxy_args install "$@" || exit 1
+# Snapshot packages before installing jq so the Agent installer records jq,
+# too, as installed by ForwardX (identical to the installer's function, tested).
+fwx_pkg_snapshot() {
+  if command -v dpkg-query >/dev/null 2>&1; then
+    dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1 ~ /^.i/ {print "pkg apt " $2}'
+  elif command -v rpm >/dev/null 2>&1; then
+    rpm -qa --qf 'pkg rpm %{NAME}\n' 2>/dev/null
+  elif command -v apk >/dev/null 2>&1; then
+    apk info 2>/dev/null | sed 's/^/pkg apk /'
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Qq 2>/dev/null | sed 's/^/pkg pacman /'
+  fi | LC_ALL=C sort -u
+}
+FORWARDX_PKG_SEED="$(mktemp /tmp/forwardx-pkg-seed.XXXXXX)"
+trap 'rm -f "$FORWARDX_PKG_SEED"' EXIT
+fwx_pkg_snapshot > "$FORWARDX_PKG_SEED" 2>/dev/null || true
+export FORWARDX_PKG_SEED
 if ! command -v jq >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y jq
   elif command -v apk >/dev/null 2>&1; then apk add --no-cache jq
@@ -26,7 +43,7 @@ if command -v flock >/dev/null 2>&1; then
   flock -n 9 || { echo '[错误] 本机已有安装任务正在运行，请稍后重试'; exit 1; }
 fi
 WORK="$(mktemp -d "$CONFIG_DIR/.discovery.XXXXXX")"
-cleanup() { rm -f "$WORK/auth" "$WORK/payload" "$WORK/response" "$WORK/state" "$WORK/install.sh"; rmdir "$WORK"; }
+cleanup() { rm -f "$WORK/auth" "$WORK/payload" "$WORK/response" "$WORK/state" "$WORK/install.sh" "$FORWARDX_PKG_SEED"; rmdir "$WORK"; }
 trap cleanup EXIT
 STATE="$CONFIG_DIR/discovery.json"
 AGENT_TOKEN=''

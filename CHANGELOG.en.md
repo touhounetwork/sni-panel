@@ -4,7 +4,7 @@
 
 ## [Unreleased]
 
-## [3.12.0] - 2026-11-28
+## [3.12.0] - 2026-11-29
 
 Merges upstream ForwardX v2.3.301–v2.3.305 panel, server, Agent and FXP changes while keeping local SNI routing, billing and permission behavior.
 
@@ -23,6 +23,25 @@ Merges upstream ForwardX v2.3.301–v2.3.305 panel, server, Agent and FXP change
 - Editing one rule in a failover group syncs only that rule. Host failover groups still choose entries by entry health (ADR-0008) and do not wait for business-target probes.
 - Agent latency probes are deduplicated per target, live host traffic refreshes faster, native nftables inbound counters move to the forward hook, FXP keeps unrelated connections when one rule changes, a new ForwardX low-latency exit strategy, and finer link speed sampling.
 - Agent install and upgrade use a dedicated ForwardX Nginx and skip system packages when Nginx / OpenResty is already present.
+
+### Performance
+
+- Editing one rule of a port-forward resource (entry group) now syncs only that rule, and listeners that did not change skip the port-occupancy check: with 12 entries and 45 SNI rules, saving a rule drops from about 12 s to about 0.2 s. Adding or removing entry members, enabling a resource and editing forward chains are also much faster, and changing an entry group's domain no longer rebuilds port-forward copies.
+- Billing and rule limits in Agent traffic reports are read and written in batches: 100 billed rules in one report take about 20 database statements instead of about 520, and reports from different hosts no longer queue on the rule-limit check.
+- The tunnel list, latency reports, heartbeat configuration, host availability, payment maintenance, subscription traffic cycles and expiry, and reminders use batched queries. Payment orders get a (status, expiresAt) index, created on upgrade.
+- Enabling a resource or creating copies still records one configuration audit per copy, now written in batches.
+
+### Uninstall
+
+- Agent uninstall lets the Agent remove the runtimes, port forwarding and firewall rules, plugin changes, Mimic and ForwardX-installed packages it set up (apt uses `--purge`; packages other software still needs are kept). fwxm stays when a panel shares the host.
+- Before removing anything, uninstall asks per category whether to remove packages ForwardX installed. Enter means yes, and nothing is removed until every question is answered; without a terminal (for example `curl … | bash`) nothing is asked and the defaults apply. Agent categories: Mimic, kernel module build environment, forwarding and diagnostic tools, other libraries. Local panel: Node.js (with the NodeSource repository) and pnpm; Node.js is kept when other global npm packages are installed. Docker panel: Docker and its data, defaulting to No when other containers exist on the host. Only panels installed from this version on record this ownership.
+
+### Fixes
+
+- Installer and management scripts now decide whether they can prompt by actually opening `/dev/tty`, so installs under cron, systemd or cloud-init no longer stop at the first prompt.
+- Package managers run during uninstall no longer read input, so they cannot swallow answers typed for later prompts.
+- The Docker panel installer accepts only a version number when reading the version inside the container and keeps retrying while the container starts, instead of reporting a false version mismatch.
+- SNI entry checks cover newly added entries when a port-forward resource is enabled or its entry group members change. Five missing English translations were added.
 
 ### Local behavior kept
 
