@@ -92,11 +92,15 @@ const boolean = (name: string): any =>
   isSqliteDialect ? sqliteInteger(name, { mode: "boolean" }) : isPostgresqlDialect ? pgBoolean(name) : mysqlBoolean(name);
 const bigint = (name: string, config?: { mode?: "number" }): any =>
   isSqliteDialect ? sqliteInteger(name) : isPostgresqlDialect ? pgBigint(name, config as any) : mysqlBigint(name, config as any);
-const nowDefault = () => (isSqliteDialect ? sql`(unixepoch())` : isPostgresqlDialect ? sql`(EXTRACT(EPOCH FROM NOW())::INT)` : sql`(UNIX_TIMESTAMP())`);
+const idref = (name: string): any =>
+  isSqliteDialect ? sqliteInteger(name)
+    : isPostgresqlDialect ? pgBigint(name, { mode: "number" })
+      : mysqlBigint(name, { mode: "number", unsigned: true });
+const nowDefault = () => (isSqliteDialect ? sql`(unixepoch())` : isPostgresqlDialect ? sql`(EXTRACT(EPOCH FROM NOW())::BIGINT)` : sql`(UNIX_TIMESTAMP())`);
 
 const mysqlEpoch = customType<{ data: Date; driverData: number | string | null }>({
   dataType() {
-    return "int";
+    return "bigint";
   },
   fromDriver(value) {
     if (value === null || value === undefined || value === "") return null as any;
@@ -112,7 +116,7 @@ const mysqlEpoch = customType<{ data: Date; driverData: number | string | null }
 
 const postgresEpoch = pgCustomType<{ data: Date; driverData: number | string | null }>({
   dataType() {
-    return "int";
+    return "bigint";
   },
   fromDriver(value) {
     if (value === null || value === undefined || value === "") return null as any;
@@ -225,7 +229,7 @@ export type InsertUser = typeof users.$inferInsert;
 export const authSessions = table("auth_sessions", {
   id: serial("id"),
   sid: varchar("sid", { length: 80 }).notNull().unique(),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   kind: varchar("kind", { length: 32 }).notNull().default("browser"),
   expiresAt: epoch("expiresAt").notNull(),
   revokedAt: epoch("revokedAt"),
@@ -338,7 +342,7 @@ export const hosts = table("hosts", {
   blockTls: boolean("blockTls").notNull().default(false),
   isOnline: boolean("isOnline").notNull().default(false),
   lastHeartbeat: epoch("lastHeartbeat"),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -350,7 +354,7 @@ export const hostGroups = table("host_groups", {
   name: text("name").notNull(),
   isEnabled: boolean("isEnabled").notNull().default(true),
   sortOrder: int("sortOrder").notNull().default(0),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -359,8 +363,8 @@ export type InsertHostGroup = typeof hostGroups.$inferInsert;
 
 export const hostGroupMembers = table("host_group_members", {
   id: serial("id"),
-  groupId: int("groupId").notNull(),
-  hostId: int("hostId").notNull(),
+  groupId: idref("groupId").notNull(),
+  hostId: idref("hostId").notNull(),
   sortOrder: int("sortOrder").notNull().default(0),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
@@ -378,7 +382,7 @@ export const aiBotWorkflows = table("ai_bot_workflows", {
 
 export const ruleGroups = table("rule_groups", {
   id: serial("id"),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   name: varchar("name", { length: 64 }).notNull(),
   sortOrder: int("sortOrder").notNull().default(0),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
@@ -386,25 +390,25 @@ export const ruleGroups = table("rule_groups", {
 
 export const ruleGroupMembers = table("rule_group_members", {
   id: serial("id"),
-  userId: int("userId").notNull(),
-  ruleId: int("ruleId").notNull(),
-  groupId: int("groupId").notNull(),
+  userId: idref("userId").notNull(),
+  ruleId: idref("ruleId").notNull(),
+  groupId: idref("groupId").notNull(),
 });
 
 export const forwardRules = table("forward_rules", {
   id: serial("id"),
-  hostId: int("hostId").notNull(),
+  hostId: idref("hostId").notNull(),
   name: text("name").notNull(),
   forwardType: varchar("forwardType", { length: 32 }).notNull().default("iptables"), // 'iptables' | 'realm' | 'socat'
   protocol: varchar("protocol", { length: 16 }).notNull().default("both"), // 'tcp' | 'udp' | 'both'
   gostMode: varchar("gostMode", { length: 32 }).notNull().default("direct"), // 'direct' | 'reverse'
   gostRelayHost: text("gostRelayHost"),
   gostRelayPort: int("gostRelayPort"),
-  tunnelId: int("tunnelId"),
+  tunnelId: idref("tunnelId"),
   tunnelExitPort: int("tunnelExitPort"),
-  forwardGroupId: int("forwardGroupId"),
-  forwardGroupRuleId: int("forwardGroupRuleId"),
-  forwardGroupMemberId: int("forwardGroupMemberId"),
+  forwardGroupId: idref("forwardGroupId"),
+  forwardGroupRuleId: idref("forwardGroupRuleId"),
+  forwardGroupMemberId: idref("forwardGroupMemberId"),
   isForwardGroupTemplate: boolean("isForwardGroupTemplate").notNull().default(false),
   sourcePort: int("sourcePort").notNull(),
   sni: text("sni"),
@@ -451,7 +455,7 @@ export const forwardRules = table("forward_rules", {
   deleteSettlementPending: boolean("deleteSettlementPending").notNull().default(false),
   runtimeDiagnostic: text("runtimeDiagnostic"),
   sortOrder: int("sortOrder").notNull().default(0),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -465,7 +469,7 @@ export const forwardGroups = table("forward_groups", {
   groupType: varchar("groupType", { length: 32 }).notNull().default("host"),
   groupMode: varchar("groupMode", { length: 32 }).notNull().default("failover"),
   exitStrategy: varchar("exitStrategy", { length: 32 }).notNull().default("round_robin"),
-  entryGroupId: int("entryGroupId"),
+  entryGroupId: idref("entryGroupId"),
   forwardType: varchar("forwardType", { length: 32 }).notNull().default("iptables"),
   // Failover groups created before group-level runtime inheritance was
   // introduced keep their legacy template-driven child semantics until an
@@ -499,8 +503,8 @@ export const forwardGroups = table("forward_groups", {
   ddnsAutoResolveEnabled: boolean("ddnsAutoResolveEnabled").notNull().default(true),
   autoFailback: boolean("autoFailback").notNull().default(true),
   isEnabled: boolean("isEnabled").notNull().default(true),
-  activeMemberId: int("activeMemberId"),
-  manualTakeoverMemberId: int("manualTakeoverMemberId"),
+  activeMemberId: idref("activeMemberId"),
+  manualTakeoverMemberId: idref("manualTakeoverMemberId"),
   manualTakeoverToken: varchar("manualTakeoverToken", { length: 64 }),
   lastDdnsValue: text("lastDdnsValue"),
   lastDdnsTtl: int("lastDdnsTtl"),
@@ -509,7 +513,7 @@ export const forwardGroups = table("forward_groups", {
   lastStatus: varchar("lastStatus", { length: 32 }).notNull().default("unknown"),
   lastMessage: text("lastMessage"),
   sortOrder: int("sortOrder").notNull().default(0),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -518,13 +522,13 @@ export type InsertForwardGroup = typeof forwardGroups.$inferInsert;
 
 export const forwardGroupMembers = table("forward_group_members", {
   id: serial("id"),
-  groupId: int("groupId").notNull(),
+  groupId: idref("groupId").notNull(),
   memberType: varchar("memberType", { length: 32 }).notNull(),
-  hostId: int("hostId"),
-  tunnelId: int("tunnelId"),
+  hostId: idref("hostId"),
+  tunnelId: idref("tunnelId"),
   connectHost: text("connectHost"),
   priority: int("priority").notNull().default(0),
-  ruleId: int("ruleId"),
+  ruleId: idref("ruleId"),
   syncDiagnostic: text("syncDiagnostic"),
   isEnabled: boolean("isEnabled").notNull().default(true),
   healthStatus: varchar("healthStatus", { length: 32 }).notNull().default("unknown"),
@@ -545,9 +549,9 @@ export type InsertForwardGroupMember = typeof forwardGroupMembers.$inferInsert;
 // across restarts without rounding the scheduled TTL or fallback window.
 export const forwardGroupRetirements = table("forward_group_retirements", {
   id: serial("id"),
-  groupId: int("groupId").notNull(),
-  memberId: int("memberId").notNull(),
-  hostId: int("hostId").notNull(),
+  groupId: idref("groupId").notNull(),
+  memberId: idref("memberId").notNull(),
+  hostId: idref("hostId").notNull(),
   ruleIds: text("ruleIds").notNull(),
   provider: varchar("provider", { length: 64 }).notNull(),
   domain: text("domain").notNull(),
@@ -564,8 +568,8 @@ export const forwardGroupRetirements = table("forward_group_retirements", {
 
 export const forwardGroupEvents = table("forward_group_events", {
   id: serial("id"),
-  groupId: int("groupId").notNull(),
-  memberId: int("memberId"),
+  groupId: idref("groupId").notNull(),
+  memberId: idref("memberId"),
   type: varchar("type", { length: 32 }).notNull(),
   message: text("message"),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
@@ -577,10 +581,10 @@ export type InsertForwardGroupEvent = typeof forwardGroupEvents.$inferInsert;
 export const tunnels = table("tunnels", {
   id: serial("id"),
   name: text("name").notNull(),
-  entryGroupId: int("entryGroupId"),
-  exitGroupId: int("exitGroupId"),
-  entryHostId: int("entryHostId").notNull(),
-  exitHostId: int("exitHostId").notNull(),
+  entryGroupId: idref("entryGroupId"),
+  exitGroupId: idref("exitGroupId"),
+  entryHostId: idref("entryHostId").notNull(),
+  exitHostId: idref("exitHostId").notNull(),
   mode: varchar("mode", { length: 32 }).notNull().default("tls"), // forwardx | tls | wss | tcp | mtls | mwss | mtcp | nginx_stream
   relayMode: varchar("relayMode", { length: 16 }).notNull().default("chain"), // chain | failover
   forwardxVersion: varchar("forwardxVersion", { length: 8 }).notNull().default("v1"),
@@ -634,7 +638,7 @@ export const tunnels = table("tunnels", {
   lastTestMessage: longtext("lastTestMessage"),
   lastTestAt: epoch("lastTestAt"),
   sortOrder: int("sortOrder").notNull().default(0),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -643,9 +647,9 @@ export type InsertTunnel = typeof tunnels.$inferInsert;
 
 export const tunnelExitNodes = table("tunnel_exit_nodes", {
   id: serial("id"),
-  tunnelId: int("tunnelId").notNull(),
+  tunnelId: idref("tunnelId").notNull(),
   seq: int("seq").notNull(),
-  hostId: int("hostId").notNull(),
+  hostId: idref("hostId").notNull(),
   listenPort: int("listenPort").notNull(),
   mimicPort: int("mimicPort").notNull().default(0),
   connectHost: text("connectHost"),
@@ -659,16 +663,16 @@ export type InsertTunnelExitNode = typeof tunnelExitNodes.$inferInsert;
 // Retain superseded identities so an old machine cannot reclaim a Token on restart.
 export const agentInstallations = table("agent_installations", {
   id: serial("id"),
-  hostId: int("hostId").notNull(),
+  hostId: idref("hostId").notNull(),
   installationId: varchar("installationId", { length: 64 }).notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 
 export const tunnelHops = table("tunnel_hops", {
   id: serial("id"),
-  tunnelId: int("tunnelId").notNull(),
+  tunnelId: idref("tunnelId").notNull(),
   seq: int("seq").notNull(),
-  hostId: int("hostId").notNull(),
+  hostId: idref("hostId").notNull(),
   listenPort: int("listenPort").notNull().default(0),
   mimicPort: int("mimicPort").notNull().default(0),
   connectHost: text("connectHost"),
@@ -678,11 +682,11 @@ export type InsertTunnelHop = typeof tunnelHops.$inferInsert;
 
 export const forwardRuleTunnelExits = table("forward_rule_tunnel_exits", {
   id: serial("id"),
-  ruleId: int("ruleId").notNull(),
-  tunnelId: int("tunnelId").notNull(),
-  exitNodeId: int("exitNodeId").notNull(),
+  ruleId: idref("ruleId").notNull(),
+  tunnelId: idref("tunnelId").notNull(),
+  exitNodeId: idref("exitNodeId").notNull(),
   exitSeq: int("exitSeq").notNull(),
-  exitHostId: int("exitHostId").notNull(),
+  exitHostId: idref("exitHostId").notNull(),
   tunnelExitPort: int("tunnelExitPort").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
@@ -692,7 +696,7 @@ export type InsertForwardRuleTunnelExit = typeof forwardRuleTunnelExits.$inferIn
 
 export const hostMetrics = table("host_metrics", {
   id: serial("id"),
-  hostId: int("hostId").notNull(),
+  hostId: idref("hostId").notNull(),
   cpuUsage: int("cpuUsage"),
   load1: real("load1"),
   load5: real("load5"),
@@ -715,7 +719,7 @@ export type InsertHostMetric = typeof hostMetrics.$inferInsert;
 
 export const hostTrafficCounters = table("host_traffic_counters", {
   id: serial("id"),
-  hostId: int("hostId").notNull().unique(),
+  hostId: idref("hostId").notNull().unique(),
   bytesIn: bigint("bytesIn", { mode: "number" }).notNull().default(0),
   bytesOut: bigint("bytesOut", { mode: "number" }).notNull().default(0),
   lastSystemIn: bigint("lastSystemIn", { mode: "number" }),
@@ -732,10 +736,10 @@ export type InsertHostTrafficCounter = typeof hostTrafficCounters.$inferInsert;
 
 export const userTrafficCounters = table("user_traffic_counters", {
   id: serial("id"),
-  userId: int("userId").notNull().unique(),
+  userId: idref("userId").notNull().unique(),
   bytesIn: bigint("bytesIn", { mode: "number" }).notNull().default(0),
   bytesOut: bigint("bytesOut", { mode: "number" }).notNull().default(0),
-  connections: int("connections").notNull().default(0),
+  connections: bigint("connections", { mode: "number" }).notNull().default(0),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -744,12 +748,12 @@ export type InsertUserTrafficCounter = typeof userTrafficCounters.$inferInsert;
 
 export const forwardRuleTrafficCounters = table("forward_rule_traffic_counters", {
   id: serial("id"),
-  ruleId: int("ruleId").notNull(),
-  hostId: int("hostId").notNull(),
-  userId: int("userId").notNull(),
+  ruleId: idref("ruleId").notNull(),
+  hostId: idref("hostId").notNull(),
+  userId: idref("userId").notNull(),
   bytesIn: bigint("bytesIn", { mode: "number" }).notNull().default(0),
   bytesOut: bigint("bytesOut", { mode: "number" }).notNull().default(0),
-  connections: int("connections").notNull().default(0),
+  connections: bigint("connections", { mode: "number" }).notNull().default(0),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -758,9 +762,9 @@ export type InsertForwardRuleTrafficCounter = typeof forwardRuleTrafficCounters.
 
 export const resourceTrafficBaselines = table("resource_traffic_baselines", {
   id: serial("id"),
-  groupId: int("groupId").notNull(),
-  ruleId: int("ruleId").notNull(),
-  hostId: int("hostId").notNull(),
+  groupId: idref("groupId").notNull(),
+  ruleId: idref("ruleId").notNull(),
+  hostId: idref("hostId").notNull(),
   bytesIn: bigint("bytesIn", { mode: "number" }).notNull().default(0),
   bytesOut: bigint("bytesOut", { mode: "number" }).notNull().default(0),
   dailyIn: bigint("dailyIn", { mode: "number" }).notNull().default(0),
@@ -771,11 +775,11 @@ export const resourceTrafficBaselines = table("resource_traffic_baselines", {
 
 export const trafficStats = table("traffic_stats", {
   id: serial("id"),
-  ruleId: int("ruleId").notNull(),
-  hostId: int("hostId").notNull(),
+  ruleId: idref("ruleId").notNull(),
+  hostId: idref("hostId").notNull(),
   bytesIn: bigint("bytesIn", { mode: "number" }).notNull().default(0),
   bytesOut: bigint("bytesOut", { mode: "number" }).notNull().default(0),
-  connections: int("connections").notNull().default(0),
+  connections: bigint("connections", { mode: "number" }).notNull().default(0),
   recordedAt: epoch("recordedAt").notNull().default(nowDefault()),
 });
 export type TrafficStat = typeof trafficStats.$inferSelect;
@@ -785,12 +789,12 @@ export const trafficStatBuckets = table("traffic_stat_buckets", {
   id: serial("id"),
   bucketStart: epoch("bucketStart").notNull(),
   bucketMinutes: int("bucketMinutes").notNull().default(30),
-  userId: int("userId").notNull(),
-  ruleId: int("ruleId").notNull(),
-  hostId: int("hostId").notNull(),
+  userId: idref("userId").notNull(),
+  ruleId: idref("ruleId").notNull(),
+  hostId: idref("hostId").notNull(),
   bytesIn: bigint("bytesIn", { mode: "number" }).notNull().default(0),
   bytesOut: bigint("bytesOut", { mode: "number" }).notNull().default(0),
-  connections: int("connections").notNull().default(0),
+  connections: bigint("connections", { mode: "number" }).notNull().default(0),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
 export type TrafficStatBucket = typeof trafficStatBuckets.$inferSelect;
@@ -798,23 +802,23 @@ export type InsertTrafficStatBucket = typeof trafficStatBuckets.$inferInsert;
 
 export const agentTrafficReports = table("agent_traffic_reports", {
   id: serial("id"),
-  hostId: int("hostId").notNull(),
+  hostId: idref("hostId").notNull(),
   producerId: varchar("producerId", { length: 128 }),
   reportId: varchar("reportId", { length: 128 }).notNull(),
   receivedAt: epoch("receivedAt").notNull().default(nowDefault()),
 });
 export const operationsTrafficDaily = table("operations_traffic_daily", {
-  id: serial("id"), dayStart: epoch("dayStart").notNull(), ruleId: int("ruleId").notNull(), hostId: int("hostId").notNull(), userId: int("userId").notNull(), logicalRuleId: int("logicalRuleId").notNull(),
+  id: serial("id"), dayStart: epoch("dayStart").notNull(), ruleId: idref("ruleId").notNull(), hostId: idref("hostId").notNull(), userId: idref("userId").notNull(), logicalRuleId: idref("logicalRuleId").notNull(),
   resourceKey: varchar("resourceKey", { length: 64 }).notNull(), ruleName: varchar("ruleName", { length: 255 }).notNull(), hostName: varchar("hostName", { length: 255 }).notNull(), resourceName: varchar("resourceName", { length: 255 }).notNull(),
   bytesIn: bigint("bytesIn", { mode: "number" }).notNull().default(0), bytesOut: bigint("bytesOut", { mode: "number" }).notNull().default(0), connections: bigint("connections", { mode: "number" }).notNull().default(0),
 });
 export const operationsSourceDaily = table("operations_source_daily", {
   knownSamples: bigint("knownSamples", { mode: "number" }).notNull().default(0),
-  id: serial("id"), dayStart: epoch("dayStart").notNull(), ruleId: int("ruleId").notNull(), hostId: int("hostId").notNull(), ip: varchar("ip", { length: 64 }).notNull(), userId: int("userId").notNull(), logicalRuleId: int("logicalRuleId").notNull(),
+  id: serial("id"), dayStart: epoch("dayStart").notNull(), ruleId: idref("ruleId").notNull(), hostId: idref("hostId").notNull(), ip: varchar("ip", { length: 64 }).notNull(), userId: idref("userId").notNull(), logicalRuleId: idref("logicalRuleId").notNull(),
   bytesIn: bigint("bytesIn", { mode: "number" }).notNull().default(0), bytesOut: bigint("bytesOut", { mode: "number" }).notNull().default(0), unknownSamples: bigint("unknownSamples", { mode: "number" }).notNull().default(0), lastSeen: epoch("lastSeen").notNull(),
 });
 export const operationsSourceStatus = table("operations_source_status", {
-  id: serial("id"), hostId: int("hostId").notNull(), status: varchar("status", { length: 32 }).notNull(), lastSeen: epoch("lastSeen").notNull(),
+  id: serial("id"), hostId: idref("hostId").notNull(), status: varchar("status", { length: 32 }).notNull(), lastSeen: epoch("lastSeen").notNull(),
 });
 export const operationsIpGeo = table("operations_ip_geo", {
   id: serial("id"), address: varchar("address", { length: 64 }).notNull(), countryCode: varchar("countryCode", { length: 8 }).notNull(),
@@ -828,12 +832,12 @@ export type InsertAgentTrafficReport = typeof agentTrafficReports.$inferInsert;
 export const probeCounterSnapshots = table("probe_counter_snapshots", {
   id: serial("id"),
   kind: varchar("kind", { length: 16 }).notNull(),
-  refId: int("refId").notNull(),
-  hostId: int("hostId").notNull(),
+  refId: idref("refId").notNull(),
+  hostId: idref("hostId").notNull(),
   probeKey: varchar("probeKey", { length: 64 }).notNull(),
   epoch: varchar("epoch", { length: 64 }).notNull(),
-  totalCount: int("totalCount").notNull(),
-  totalSuccesses: int("totalSuccesses").notNull(),
+  totalCount: bigint("totalCount", { mode: "number" }).notNull(),
+  totalSuccesses: bigint("totalSuccesses", { mode: "number" }).notNull(),
   batchCount: int("batchCount").notNull(),
   batchSuccesses: int("batchSuccesses").notNull(),
   recordedAt: epoch("recordedAt").notNull().default(nowDefault()),
@@ -841,7 +845,7 @@ export const probeCounterSnapshots = table("probe_counter_snapshots", {
 
 export const tunnelLatencyStats = table("tunnel_latency_stats", {
   id: serial("id"),
-  tunnelId: int("tunnelId").notNull(),
+  tunnelId: idref("tunnelId").notNull(),
   seriesKey: varchar("seriesKey", { length: 64 }),
   seriesLabel: text("seriesLabel"),
   latencyMs: int("latencyMs"),
@@ -858,7 +862,7 @@ export type InsertTunnelLatencyStat = typeof tunnelLatencyStats.$inferInsert;
 
 export const forwardGroupLatencyStats = table("forward_group_latency_stats", {
   id: serial("id"),
-  groupId: int("groupId").notNull(),
+  groupId: idref("groupId").notNull(),
   latencyMs: int("latencyMs"),
   isTimeout: boolean("isTimeout").notNull().default(false),
   probeCount: int("probeCount").notNull().default(1),
@@ -883,7 +887,7 @@ export const hostProbeServices = table("host_probe_services", {
   intervalSeconds: int("intervalSeconds").notNull().default(30),
   isEnabled: boolean("isEnabled").notNull().default(true),
   sortOrder: int("sortOrder").notNull().default(0),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -893,7 +897,7 @@ export type InsertHostProbeService = typeof hostProbeServices.$inferInsert;
 export const hostAvailabilityIntervals = table("host_availability_intervals", {
   id: serial("id"),
   observationKey: varchar("observationKey", { length: 36 }).notNull().unique(),
-  hostId: int("hostId").notNull(),
+  hostId: idref("hostId").notNull(),
   online: int("online").notNull(),
   offlineIncident: int("offlineIncident").notNull().default(0),
   startAt: epoch("startAt").notNull(),
@@ -904,7 +908,7 @@ export const commandBatches = table("command_batches", {
   id: serial("id"),
   command: longtext("command").notNull(),
   timeoutSeconds: int("timeoutSeconds").notNull(),
-  createdBy: int("createdBy"),
+  createdBy: idref("createdBy"),
   createdByName: varchar("createdByName", { length: 255 }),
   hostCount: int("hostCount").notNull(),
   createdAt: epoch("createdAt").notNull(),
@@ -913,8 +917,8 @@ export const commandBatches = table("command_batches", {
 
 export const commandBatchResults = table("command_batch_results", {
   id: serial("id"),
-  batchId: int("batchId").notNull(),
-  hostId: int("hostId").notNull(),
+  batchId: idref("batchId").notNull(),
+  hostId: idref("hostId").notNull(),
   hostName: varchar("hostName", { length: 255 }).notNull(),
   taskId: varchar("taskId", { length: 64 }).notNull().unique(),
   status: varchar("status", { length: 16 }).notNull(),
@@ -930,7 +934,7 @@ export const commandBatchResults = table("command_batch_results", {
 
 export const hostInstallHooks = table("host_install_hooks", {
   id: serial("id"),
-  hostId: int("hostId").notNull().unique(),
+  hostId: idref("hostId").notNull().unique(),
   mode: varchar("mode", { length: 16 }).notNull().default("inherit"),
   command: longtext("command"),
   lastRunAt: epoch("lastRunAt"),
@@ -947,8 +951,8 @@ export const hostInstallHooks = table("host_install_hooks", {
 
 export const hostProbeServiceStats = table("host_probe_service_stats", {
   id: serial("id"),
-  serviceId: int("serviceId").notNull(),
-  hostId: int("hostId").notNull(),
+  serviceId: idref("serviceId").notNull(),
+  hostId: idref("hostId").notNull(),
   latencyMs: int("latencyMs"),
   isTimeout: boolean("isTimeout").notNull().default(false),
   probeCount: int("probeCount").notNull().default(1),
@@ -980,7 +984,7 @@ export const agentTokens = table("agent_tokens", {
   token: text("token").notNull().unique(),
   discoveryRegistrationId: varchar("discoveryRegistrationId", { length: 64 }).unique(),
   firstOnlineAt: epoch("firstOnlineAt"),
-  hostId: int("hostId"),
+  hostId: idref("hostId"),
   description: text("description"),
   registrationMode: varchar("registrationMode", { length: 16 }).notNull().default("single"),
   maxRegistrations: int("maxRegistrations").notNull().default(1),
@@ -988,7 +992,7 @@ export const agentTokens = table("agent_tokens", {
   usedRegistrations: int("usedRegistrations").notNull().default(0),
   isUsed: boolean("isUsed").notNull().default(false),
   sortOrder: int("sortOrder").notNull().default(0),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type AgentToken = typeof agentTokens.$inferSelect;
@@ -996,9 +1000,9 @@ export type InsertAgentToken = typeof agentTokens.$inferInsert;
 
 export const forwardTests = table("forward_tests", {
   id: serial("id"),
-  ruleId: int("ruleId").notNull(),
-  hostId: int("hostId").notNull(),
-  userId: int("userId").notNull(),
+  ruleId: idref("ruleId").notNull(),
+  hostId: idref("hostId").notNull(),
+  userId: idref("userId").notNull(),
   status: varchar("status", { length: 32 }).notNull().default("pending"), // pending | running | success | failed | timeout
   listenOk: boolean("listenOk").notNull().default(false),
   targetReachable: boolean("targetReachable").notNull().default(false),
@@ -1018,8 +1022,8 @@ export type InsertForwardTest = typeof forwardTests.$inferInsert;
 // ===== TCPing 延迟统计表 =====
 export const tcpingStats = table("tcping_stats", {
   id: serial("id"),
-  ruleId: int("ruleId").notNull(),
-  hostId: int("hostId").notNull(),
+  ruleId: idref("ruleId").notNull(),
+  hostId: idref("hostId").notNull(),
   latencyMs: int("latencyMs"),           // 延迟毫秒数，null 表示超时/不可达
   isTimeout: boolean("isTimeout").notNull().default(false),
   probeCount: int("probeCount").notNull().default(1),
@@ -1044,7 +1048,7 @@ export type InsertSystemSetting = typeof systemSettings.$inferInsert;
 export const paymentOrders = table("payment_orders", {
   id: serial("id"),
   outTradeNo: text("outTradeNo").notNull().unique(),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   provider: varchar("provider", { length: 32 }).notNull(), // easypay | alipay | wxpay | stripe | gmpay
   paymentType: varchar("paymentType", { length: 32 }).notNull(), // alipay | wxpay | stripe | usdt
   status: varchar("status", { length: 32 }).notNull().default("pending"), // pending | paid | completed | expired | cancelled | failed
@@ -1057,11 +1061,11 @@ export const paymentOrders = table("payment_orders", {
   payUrl: text("payUrl"),
   qrCode: text("qrCode"),
   orderType: varchar("orderType", { length: 32 }).notNull().default("balance"), // balance | plan | test
-  planId: int("planId"),
-  subscriptionId: int("subscriptionId"),
+  planId: idref("planId"),
+  subscriptionId: idref("subscriptionId"),
   planQuantity: int("planQuantity").notNull().default(1),
   planDurationDays: int("planDurationDays"), // Purchased total duration; null for legacy orders.
-  discountCodeId: int("discountCodeId"),
+  discountCodeId: idref("discountCodeId"),
   discountConsumed: boolean("discountConsumed").notNull().default(false),
   stockReserved: boolean("stockReserved").notNull().default(false),
   discountAmountCents: bigint("discountAmountCents", { mode: "number" }).notNull().default(0),
@@ -1108,8 +1112,8 @@ export type InsertSubscriptionPlan = typeof subscriptionPlans.$inferInsert;
 
 export const subscriptionPlanHosts = table("subscription_plan_hosts", {
   id: serial("id"),
-  planId: int("planId").notNull(),
-  hostId: int("hostId").notNull(),
+  planId: idref("planId").notNull(),
+  hostId: idref("hostId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type SubscriptionPlanHost = typeof subscriptionPlanHosts.$inferSelect;
@@ -1117,8 +1121,8 @@ export type InsertSubscriptionPlanHost = typeof subscriptionPlanHosts.$inferInse
 
 export const subscriptionPlanTunnels = table("subscription_plan_tunnels", {
   id: serial("id"),
-  planId: int("planId").notNull(),
-  tunnelId: int("tunnelId").notNull(),
+  planId: idref("planId").notNull(),
+  tunnelId: idref("tunnelId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type SubscriptionPlanTunnel = typeof subscriptionPlanTunnels.$inferSelect;
@@ -1126,8 +1130,8 @@ export type InsertSubscriptionPlanTunnel = typeof subscriptionPlanTunnels.$infer
 
 export const subscriptionPlanForwardGroups = table("subscription_plan_forward_groups", {
   id: serial("id"),
-  planId: int("planId").notNull(),
-  forwardGroupId: int("forwardGroupId").notNull(),
+  planId: idref("planId").notNull(),
+  forwardGroupId: idref("forwardGroupId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type SubscriptionPlanForwardGroup = typeof subscriptionPlanForwardGroups.$inferSelect;
@@ -1135,7 +1139,7 @@ export type InsertSubscriptionPlanForwardGroup = typeof subscriptionPlanForwardG
 
 export const subscriptionPlanTrafficAddons = table("subscription_plan_traffic_addons", {
   id: serial("id"),
-  planId: int("planId").notNull(),
+  planId: idref("planId").notNull(),
   trafficBytes: bigint("trafficBytes", { mode: "number" }).notNull().default(0),
   priceCents: bigint("priceCents", { mode: "number" }).notNull().default(0),
   isActive: boolean("isActive").notNull().default(true),
@@ -1148,8 +1152,8 @@ export type InsertSubscriptionPlanTrafficAddon = typeof subscriptionPlanTrafficA
 
 export const userSubscriptions = table("user_subscriptions", {
   id: serial("id"),
-  userId: int("userId").notNull(),
-  planId: int("planId").notNull(),
+  userId: idref("userId").notNull(),
+  planId: idref("planId").notNull(),
   status: varchar("status", { length: 32 }).notNull().default("active"), // active | expired | cancelled
   source: varchar("source", { length: 32 }).notNull().default("admin"), // admin | payment | balance | redeem
   // Administrative grants may explicitly allow the owner to renew at the plan price.
@@ -1172,15 +1176,15 @@ export type InsertUserSubscription = typeof userSubscriptions.$inferInsert;
 
 export const userTrafficAddons = table("user_traffic_addons", {
   id: serial("id"),
-  userId: int("userId").notNull(),
-  subscriptionId: int("subscriptionId").notNull(),
-  planId: int("planId").notNull(),
-  addonId: int("addonId"),
+  userId: idref("userId").notNull(),
+  subscriptionId: idref("subscriptionId").notNull(),
+  planId: idref("planId").notNull(),
+  addonId: idref("addonId"),
   trafficBytes: bigint("trafficBytes", { mode: "number" }).notNull().default(0),
   priceCents: bigint("priceCents", { mode: "number" }).notNull().default(0),
   source: varchar("source", { length: 32 }).notNull().default("user"), // user | admin
   status: varchar("status", { length: 32 }).notNull().default("active"), // active | expired
-  operatorUserId: int("operatorUserId"),
+  operatorUserId: idref("operatorUserId"),
   description: text("description"),
   cycleResetAt: epoch("cycleResetAt"),
   expiresAt: epoch("expiresAt"),
@@ -1193,14 +1197,14 @@ export type InsertUserTrafficAddon = typeof userTrafficAddons.$inferInsert;
 
 export const balanceTransactions = table("balance_transactions", {
   id: serial("id"),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   type: varchar("type", { length: 32 }).notNull(), // admin_recharge | admin_adjust | payment | purchase | redeem | traffic_addon_purchase
   amountCents: bigint("amountCents", { mode: "number" }).notNull(),
   balanceAfterCents: bigint("balanceAfterCents", { mode: "number" }).notNull(),
   description: text("description"),
-  operatorUserId: int("operatorUserId"),
+  operatorUserId: idref("operatorUserId"),
   paymentOrderNo: text("paymentOrderNo"),
-  redemptionCodeId: int("redemptionCodeId"),
+  redemptionCodeId: idref("redemptionCodeId"),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type BalanceTransaction = typeof balanceTransactions.$inferSelect;
@@ -1213,7 +1217,7 @@ export const trafficBillingConfigs = table("traffic_billing_configs", {
   stockLimit: int("stockLimit").notNull().default(0),
   maxRulesPerUser: int("maxRulesPerUser").notNull().default(0),
   resourceType: varchar("resourceType", { length: 16 }).notNull(), // host | tunnel | forward_group
-  resourceId: int("resourceId").notNull(),
+  resourceId: idref("resourceId").notNull(),
   enabled: boolean("enabled").notNull().default(true),
   requiresPermission: boolean("requiresPermission").notNull().default(false),
   description: text("description"),
@@ -1228,10 +1232,10 @@ export type InsertTrafficBillingConfig = typeof trafficBillingConfigs.$inferInse
 
 export const trafficBillingRecords = table("traffic_billing_records", {
   id: serial("id"),
-  userId: int("userId").notNull(),
-  ruleId: int("ruleId").notNull(),
+  userId: idref("userId").notNull(),
+  ruleId: idref("ruleId").notNull(),
   resourceType: varchar("resourceType", { length: 16 }).notNull(),
-  resourceId: int("resourceId").notNull(),
+  resourceId: idref("resourceId").notNull(),
   bytes: bigint("bytes", { mode: "number" }).notNull().default(0),
   billedGb: int("billedGb").notNull().default(0),
   pricePerGbCents: bigint("pricePerGbCents", { mode: "number" }).notNull().default(0),
@@ -1246,9 +1250,9 @@ export type InsertTrafficBillingRecord = typeof trafficBillingRecords.$inferInse
 
 export const trafficBillingUsage = table("traffic_billing_usage", {
   id: serial("id"),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   resourceType: varchar("resourceType", { length: 16 }).notNull(),
-  resourceId: int("resourceId").notNull(),
+  resourceId: idref("resourceId").notNull(),
   totalBytes: bigint("totalBytes", { mode: "number" }).notNull().default(0),
   billedGb: int("billedGb").notNull().default(0),
   pendingMilliCents: bigint("pendingMilliCents", { mode: "number" }).notNull().default(0),
@@ -1259,10 +1263,10 @@ export type InsertTrafficBillingUsage = typeof trafficBillingUsage.$inferInsert;
 
 export const trafficBillingRuleUsage = table("traffic_billing_rule_usage", {
   id: serial("id"),
-  userId: int("userId").notNull(),
-  ruleId: int("ruleId").notNull(),
+  userId: idref("userId").notNull(),
+  ruleId: idref("ruleId").notNull(),
   resourceType: varchar("resourceType", { length: 16 }).notNull(),
-  resourceId: int("resourceId").notNull(),
+  resourceId: idref("resourceId").notNull(),
   totalBytes: bigint("totalBytes", { mode: "number" }).notNull().default(0),
   billedGb: int("billedGb").notNull().default(0),
   pendingMilliCents: bigint("pendingMilliCents", { mode: "number" }).notNull().default(0),
@@ -1274,9 +1278,9 @@ export type InsertTrafficBillingRuleUsage = typeof trafficBillingRuleUsage.$infe
 
 export const userTrafficBillingPermissions = table("user_traffic_billing_permissions", {
   id: serial("id"),
-  userId: int("userId").notNull(),
+  userId: idref("userId").notNull(),
   resourceType: varchar("resourceType", { length: 16 }).notNull(),
-  resourceId: int("resourceId").notNull(),
+  resourceId: idref("resourceId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type UserTrafficBillingPermission = typeof userTrafficBillingPermissions.$inferSelect;
@@ -1286,15 +1290,15 @@ export const redemptionCodes = table("redemption_codes", {
   id: serial("id"),
   code: text("code").notNull().unique(),
   type: varchar("type", { length: 32 }).notNull(), // plan | balance
-  planId: int("planId"),
+  planId: idref("planId"),
   durationDays: int("durationDays"),
   amountCents: bigint("amountCents", { mode: "number" }).notNull().default(0),
   startsAt: epoch("startsAt"),
   expiresAt: epoch("expiresAt"),
   isActive: boolean("isActive").notNull().default(true),
-  usedByUserId: int("usedByUserId"),
+  usedByUserId: idref("usedByUserId"),
   usedAt: epoch("usedAt"),
-  createdByUserId: int("createdByUserId"),
+  createdByUserId: idref("createdByUserId"),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -1311,7 +1315,7 @@ export const discountCodes = table("discount_codes", {
   startsAt: epoch("startsAt"),
   expiresAt: epoch("expiresAt"),
   isActive: boolean("isActive").notNull().default(true),
-  createdByUserId: int("createdByUserId"),
+  createdByUserId: idref("createdByUserId"),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -1320,8 +1324,8 @@ export type InsertDiscountCode = typeof discountCodes.$inferInsert;
 
 export const discountCodePlans = table("discount_code_plans", {
   id: serial("id"),
-  discountCodeId: int("discountCodeId").notNull(),
-  planId: int("planId").notNull(),
+  discountCodeId: idref("discountCodeId").notNull(),
+  planId: idref("planId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type DiscountCodePlan = typeof discountCodePlans.$inferSelect;
@@ -1336,7 +1340,7 @@ export const announcements = table("announcements", {
   isActive: boolean("isActive").notNull().default(true),
   startsAt: epoch("startsAt"),
   expiresAt: epoch("expiresAt"),
-  createdByUserId: int("createdByUserId"),
+  createdByUserId: idref("createdByUserId"),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
   updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
@@ -1345,8 +1349,8 @@ export type InsertAnnouncement = typeof announcements.$inferInsert;
 
 export const announcementReads = table("announcement_reads", {
   id: serial("id"),
-  announcementId: int("announcementId").notNull(),
-  userId: int("userId").notNull(),
+  announcementId: idref("announcementId").notNull(),
+  userId: idref("userId").notNull(),
   dismissedAt: epoch("dismissedAt").notNull().default(nowDefault()),
 });
 export type AnnouncementRead = typeof announcementReads.$inferSelect;
@@ -1399,7 +1403,7 @@ export const pluginAssets = table("plugin_assets", {
   pluginId: varchar("pluginId", { length: 128 }).notNull(),
   path: text("path").notNull(),
   contentType: varchar("contentType", { length: 128 }),
-  size: int("size").notNull().default(0),
+  size: bigint("size", { mode: "number" }).notNull().default(0),
   sha256: varchar("sha256", { length: 64 }),
   content: text("content"),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
@@ -1412,7 +1416,7 @@ export const pluginAgentStates = table("plugin_agent_states", {
   id: serial("id"),
   pluginId: varchar("pluginId", { length: 128 }).notNull(),
   resourceViewId: varchar("resourceViewId", { length: 128 }).notNull(),
-  hostId: int("hostId").notNull(),
+  hostId: idref("hostId").notNull(),
   pluginVersion: varchar("pluginVersion", { length: 64 }),
   actionId: varchar("actionId", { length: 128 }),
   groupId: varchar("groupId", { length: 64 }),
@@ -1432,11 +1436,11 @@ export type InsertPluginAgentState = typeof pluginAgentStates.$inferInsert;
 export const configAuditEvents = table("config_audit_events", {
   id: serial("id"),
   resourceType: varchar("resourceType", { length: 32 }).notNull(),
-  resourceId: int("resourceId").notNull(),
-  hostId: int("hostId"),
+  resourceId: idref("resourceId").notNull(),
+  hostId: idref("hostId"),
   action: varchar("action", { length: 32 }).notNull(),
   source: varchar("source", { length: 64 }).notNull().default("system"),
-  actorUserId: int("actorUserId"),
+  actorUserId: idref("actorUserId"),
   actorName: text("actorName"),
   requestId: varchar("requestId", { length: 64 }),
   requestPath: text("requestPath"),
@@ -1452,8 +1456,8 @@ export type InsertConfigAuditEvent = typeof configAuditEvents.$inferInsert;
 // ===== 用户-主机权限表（管理员指定用户可使用哪些 Agent/主机） =====
 export const userHostPermissions = table("user_host_permissions", {
   id: serial("id"),
-  userId: int("userId").notNull(),
-  hostId: int("hostId").notNull(),
+  userId: idref("userId").notNull(),
+  hostId: idref("hostId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type UserHostPermission = typeof userHostPermissions.$inferSelect;
@@ -1461,16 +1465,16 @@ export type InsertUserHostPermission = typeof userHostPermissions.$inferInsert;
 
 export const userTunnelPermissions = table("user_tunnel_permissions", {
   id: serial("id"),
-  userId: int("userId").notNull(),
-  tunnelId: int("tunnelId").notNull(),
+  userId: idref("userId").notNull(),
+  tunnelId: idref("tunnelId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type UserTunnelPermission = typeof userTunnelPermissions.$inferSelect;
 export type InsertUserTunnelPermission = typeof userTunnelPermissions.$inferInsert;
 export const userForwardGroupPermissions = table("user_forward_group_permissions", {
   id: serial("id"),
-  userId: int("userId").notNull(),
-  forwardGroupId: int("forwardGroupId").notNull(),
+  userId: idref("userId").notNull(),
+  forwardGroupId: idref("forwardGroupId").notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export type UserForwardGroupPermission = typeof userForwardGroupPermissions.$inferSelect;
@@ -1479,28 +1483,28 @@ export type InsertUserForwardGroupPermission = typeof userForwardGroupPermission
 // Support records deliberately use service snapshots, not resource foreign keys:
 // removing/revoking a service must not delete its support history or block removal.
 export const supportTickets = table("support_tickets", {
-  id: serial("id"), userId: int("userId").notNull(), title: varchar("title", { length: 160 }).notNull(),
+  id: serial("id"), userId: idref("userId").notNull(), title: varchar("title", { length: 160 }).notNull(),
   status: varchar("status", { length: 24 }).notNull().default("open"), priority: varchar("priority", { length: 16 }).notNull().default("normal"),
   category: varchar("category", { length: 24 }).notNull().default("technical"), serviceType: varchar("serviceType", { length: 24 }),
-  serviceId: int("serviceId"), serviceName: text("serviceName"), assignedTo: int("assignedTo"),
+  serviceId: idref("serviceId"), serviceName: text("serviceName"), assignedTo: idref("assignedTo"),
   version: int("version").notNull().default(1), publicVersion: int("publicVersion").notNull().default(1),
   rating: int("rating"), ratingComment: text("ratingComment"), firstResponseAt: epoch("firstResponseAt"),
   resolvedAt: epoch("resolvedAt"), closedAt: epoch("closedAt"),
   createdAt: epoch("createdAt").notNull().default(nowDefault()), updatedAt: epoch("updatedAt").notNull().default(nowDefault()),
 });
 export const supportTicketMessages = table("support_ticket_messages", {
-  id: serial("id"), ticketId: int("ticketId").notNull(), authorId: int("authorId").notNull(),
+  id: serial("id"), ticketId: idref("ticketId").notNull(), authorId: idref("authorId").notNull(),
   authorName: varchar("authorName", { length: 160 }).notNull(), authorRole: varchar("authorRole", { length: 16 }).notNull(),
   kind: varchar("kind", { length: 16 }).notNull().default("reply"), visibility: varchar("visibility", { length: 16 }).notNull().default("public"),
   content: longtext("content").notNull(), createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export const supportTicketAttachments = table("support_ticket_attachments", {
-  id: serial("id"), ticketId: int("ticketId").notNull(), messageId: int("messageId").notNull(),
+  id: serial("id"), ticketId: idref("ticketId").notNull(), messageId: idref("messageId").notNull(),
   name: varchar("name", { length: 160 }).notNull(), mime: varchar("mime", { length: 64 }).notNull(),
-  size: int("size").notNull(), base64: longtext("base64").notNull(),
+  size: bigint("size", { mode: "number" }).notNull(), base64: longtext("base64").notNull(),
 });
 export const supportTicketReads = table("support_ticket_reads", {
-  id: serial("id"), ticketId: int("ticketId").notNull(), userId: int("userId").notNull(), version: int("version").notNull().default(0),
+  id: serial("id"), ticketId: idref("ticketId").notNull(), userId: idref("userId").notNull(), version: int("version").notNull().default(0),
 });
 export const supportCannedReplies = table("support_canned_replies", {
   id: serial("id"), title: varchar("title", { length: 120 }).notNull(), content: longtext("content").notNull(),
@@ -1508,29 +1512,29 @@ export const supportCannedReplies = table("support_canned_replies", {
 });
 
 export const affiliateAccounts = table("affiliate_accounts", {
-  id: serial("id"), userId: int("userId").notNull(), availableCents: bigint("availableCents", { mode: "number" }).notNull().default(0),
+  id: serial("id"), userId: idref("userId").notNull(), availableCents: bigint("availableCents", { mode: "number" }).notNull().default(0),
   blocked: boolean("blocked").notNull().default(false), rateBps: int("rateBps"), createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export const affiliateCodes = table("affiliate_codes", {
-  id: serial("id"), userId: int("userId").notNull(), code: varchar("code", { length: 32 }).notNull(),
+  id: serial("id"), userId: idref("userId").notNull(), code: varchar("code", { length: 32 }).notNull(),
   active: boolean("active").notNull().default(true), createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export const affiliateReferrals = table("affiliate_referrals", {
-  id: serial("id"), userId: int("userId").notNull(), affiliateUserId: int("affiliateUserId").notNull(), codeId: int("codeId").notNull(), createdAt: epoch("createdAt").notNull().default(nowDefault()),
+  id: serial("id"), userId: idref("userId").notNull(), affiliateUserId: idref("affiliateUserId").notNull(), codeId: idref("codeId").notNull(), createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });
 export const affiliateCommissions = table("affiliate_commissions", {
-  id: serial("id"), userId: int("userId").notNull(), referredUserId: int("referredUserId").notNull(), orderNo: varchar("orderNo", { length: 128 }).notNull(),
+  id: serial("id"), userId: idref("userId").notNull(), referredUserId: idref("referredUserId").notNull(), orderNo: varchar("orderNo", { length: 128 }).notNull(),
   orderAmountCents: bigint("orderAmountCents", { mode: "number" }).notNull(), amountCents: bigint("amountCents", { mode: "number" }).notNull(), rateBps: int("rateBps").notNull(),
   status: varchar("status", { length: 24 }).notNull().default("pending"), confirmAt: epoch("confirmAt").notNull(), reason: text("reason"),
   createdAt: epoch("createdAt").notNull().default(nowDefault()), settledAt: epoch("settledAt"),
 });
 export const affiliateWithdrawals = table("affiliate_withdrawals", {
-  id: serial("id"), userId: int("userId").notNull(), amountCents: bigint("amountCents", { mode: "number" }).notNull(), method: varchar("method", { length: 24 }).notNull(),
+  id: serial("id"), userId: idref("userId").notNull(), amountCents: bigint("amountCents", { mode: "number" }).notNull(), method: varchar("method", { length: 24 }).notNull(),
   account: text("account").notNull(), payee: varchar("payee", { length: 120 }).notNull(), status: varchar("status", { length: 24 }).notNull().default("pending"),
-  note: text("note"), operatorUserId: int("operatorUserId"), requestKey: varchar("requestKey", { length: 64 }).notNull(),
+  note: text("note"), operatorUserId: idref("operatorUserId"), requestKey: varchar("requestKey", { length: 64 }).notNull(),
   createdAt: epoch("createdAt").notNull().default(nowDefault()), reviewedAt: epoch("reviewedAt"),
 });
 export const affiliateLedger = table("affiliate_ledger", {
-  id: serial("id"), userId: int("userId").notNull(), type: varchar("type", { length: 32 }).notNull(), amountCents: bigint("amountCents", { mode: "number" }).notNull(),
-  balanceAfterCents: bigint("balanceAfterCents", { mode: "number" }).notNull(), reference: varchar("reference", { length: 128 }).notNull(), operatorUserId: int("operatorUserId"), note: text("note"), createdAt: epoch("createdAt").notNull().default(nowDefault()),
+  id: serial("id"), userId: idref("userId").notNull(), type: varchar("type", { length: 32 }).notNull(), amountCents: bigint("amountCents", { mode: "number" }).notNull(),
+  balanceAfterCents: bigint("balanceAfterCents", { mode: "number" }).notNull(), reference: varchar("reference", { length: 128 }).notNull(), operatorUserId: idref("operatorUserId"), note: text("note"), createdAt: epoch("createdAt").notNull().default(nowDefault()),
 });

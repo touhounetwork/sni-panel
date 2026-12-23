@@ -28,6 +28,7 @@ await build({
   sourcemap: true,
   // Resolve path aliases
   alias: {
+    "@": "./client/src",
     "@shared": "./shared",
   },
   banner: {

@@ -535,7 +535,7 @@ function normalizeColumnValue(value: any, kind: DatabaseKind, column: ColumnDef)
     const boolValue = value === true || value === 1 || value === "1" || String(value).toLowerCase() === "true";
     return kind === "postgresql" ? boolValue : boolValue ? 1 : 0;
   }
-  if (column.type === "id" || column.type === "int" || column.type === "epoch") {
+  if (column.type === "id" || column.type === "idref" || column.type === "int" || column.type === "epoch") {
     if (value === "") return null;
     if (column.type === "epoch" && typeof value === "string") {
       const parsedDate = Date.parse(value);

@@ -1,6 +1,12 @@
 # 版本与文档更新
 
-## 本版源码 3.12.0
+## 3.12.1
+
+面板源码版本为 `3.12.1`，Agent 和 ForwardX FXP runtime 保持 `3.12.0`，从 3.12.0 升级只需更新面板。
+
+修复流量统计累计连接数写满 32 位整数后 `/api/agent/traffic`、`/api/sync` 持续返回 500 的问题；外键引用列与主键统一为 `BIGINT UNSIGNED`，计数、探针累计和大小字段改为 `BIGINT`，`epoch` 时间列在 MySQL／PostgreSQL 改为 `BIGINT`。旧库会在首次启动时自动升级列类型，包含历史大表的表会重建一次，建议先备份数据库并在低峰期升级。详见[更新日志](https://github.com/touhounetwork/sni-panel/blob/main/CHANGELOG.md)。
+
+## 3.12.0
 
 面板、Agent 和 ForwardX FXP runtime 统一为 `3.12.0`，累计合入上游 v2.3.301–v2.3.305。主要变化：主机自动发现（默认关闭，手动新建与重置 Token 保留）、主机流媒体解锁检测、GOST TLS／ForwardX V2 反向隧道、GOST 隧道共用出口 Relay、套餐多期与多周期价格、支付手续费、按「用户 + 入口主机」的最大连接数（不含 SNI 共用端口）、需管理员批准的 Mimic 编译缓存。
 

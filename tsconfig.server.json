@@ -13,6 +13,7 @@
     "declaration": false,
     "baseUrl": ".",
     "paths": {
+      "@/*": ["./client/src/*"],
       "@shared/*": ["./shared/*"]
     }
   },

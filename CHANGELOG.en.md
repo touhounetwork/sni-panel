@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+## [3.12.1] - 2026-12-24
+
+### Fixes
+
+- Fixed `/api/agent/traffic` and `/api/sync` returning 500 for every Agent after the cumulative traffic connection counter exceeded the `INT` limit, which blocked traffic and connection accounting. `connections` and other cumulative counters, probe counters and byte-size columns are now `BIGINT`.
+- Database foreign-key reference columns now match primary keys as `BIGINT UNSIGNED`, and `epoch` timestamp columns use `BIGINT` on MySQL / PostgreSQL to avoid overflow after 2038.
+- On startup the panel automatically widens legacy narrow `INT` columns to `BIGINT`; multiple columns of one table share a single `ALTER`, and restarts do not run it again.
+- Added the `@` path alias to the server type-check and bundle configuration, fixing resolution of shared web modules.
+
+### Version and upgrade notes
+
+- Panel: `3.12.1`; Agent and ForwardX FXP runtime: `3.12.0`. Upgrades from 3.12.0 require only the panel update.
+- The first startup rebuilds tables that still have legacy `INT` timestamp, reference and counter columns; large history tables such as `traffic_stats` and `host_metrics` may take a while. Back up the database and restart the panel during a low-traffic window.
+
 ## [3.12.0] - 2026-11-29
 
 Merges upstream ForwardX v2.3.301–v2.3.305 panel, server, Agent and FXP changes while keeping local SNI routing, billing and permission behavior.

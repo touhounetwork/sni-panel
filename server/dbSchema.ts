@@ -5,7 +5,7 @@ import { seamlessBackgroundPaused } from "./seamlessMigrationState";
 import { getDatabaseKind, getPool, getPostgresPool, getSqlite } from "./dbRuntime";
 import { normalizeSidebarMenuSettings } from "../shared/sidebarMenu";
 
-export type ColumnType = "id" | "text" | "longtext" | "varchar" | "int" | "bigint" | "real" | "bool" | "epoch";
+export type ColumnType = "id" | "idref" | "text" | "longtext" | "varchar" | "int" | "bigint" | "real" | "bool" | "epoch";
 
 export type ColumnDef = {
   name: string;
@@ -143,7 +143,7 @@ async function resetPostgresqlSniProxyProtocol(pool: pg.Pool) {
   // Mark only after the reset so a failed attempt is retried next startup.
   await pool.query(sniProxyProtocolResetSql((id) => quote("postgresql", id), "FALSE"));
   await pool.query(
-    `INSERT INTO "system_settings" ("key", value, "updatedAt") VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::INT) ON CONFLICT ("key") DO NOTHING`,
+    `INSERT INTO "system_settings" ("key", value, "updatedAt") VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::BIGINT) ON CONFLICT ("key") DO NOTHING`,
     [SNI_PROXY_PROTOCOL_RESET_MARKER],
   );
 }
@@ -180,7 +180,7 @@ async function backfillPostgresqlLastAutoTrafficReset(pool: pg.Pool) {
   await pool.query(
     `WITH claimed AS (
        INSERT INTO "system_settings" ("key", value, "updatedAt")
-       VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::INT)
+       VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::BIGINT)
        ON CONFLICT ("key") DO NOTHING
        RETURNING "key"
      )
@@ -195,54 +195,54 @@ async function backfillPostgresqlLastAutoTrafficReset(pool: pg.Pool) {
 
 const tables: TableDef[] = [
   { name: "resource_traffic_baselines", columns: [
-    c("id", "id"), c("groupId", "int", { notNull: true }), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }),
+    c("id", "id"), c("groupId", "idref", { notNull: true }), c("ruleId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }),
     c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }),
     c("dailyIn", "bigint", { notNull: true, default: 0 }), c("dailyOut", "bigint", { notNull: true, default: 0 }),
     c("resetDay", "epoch", { notNull: true }), c("resetAt", "epoch", { notNull: true }),
   ], unique: [["groupId", "ruleId", "hostId"]], indexes: [["ruleId"]] },
   // Provider credentials and action state must be reconfigured after core merge migrations.
-  { name: "host_probe_health", columns: [c("id", "id"), c("serviceId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("config", "text", { notNull: true }), c("hookCiphertext", "longtext"), c("state", "text"), c("updatedAt", "epoch", { notNull: true })], unique: [["serviceId"]], indexes: [["hostId"]] },
-  { name: "host_ip_switch_attempts", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("serviceId", "int", { notNull: true }), c("incidentId", "varchar", { length: 64, notNull: true }), c("status", "varchar", { length: 40, notNull: true }), c("reason", "varchar", { length: 40 }), c("httpStatus", "int"), c("createdAt", "epoch", { notNull: true }), c("finishedAt", "epoch"), c("cooldownUntil", "epoch"), c("oldIp", "varchar", { length: 64 }), c("addressSnapshot", "text"), c("newIp", "varchar", { length: 64 }), c("acknowledged", "bool", { notNull: true, default: false })], unique: [["incidentId"]], indexes: [["hostId", "createdAt"], ["serviceId", "createdAt"], ["status", "createdAt"], ["createdAt", "id"]] },
-  { name: "operations_alert_state", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("metric", "varchar", { length: 16, notNull: true }), c("phase", "varchar", { length: 16, notNull: true }), c("since", "epoch", { notNull: true }), c("lastSeen", "epoch", { notNull: true }), c("peak", "int", { notNull: true })], unique: [["hostId", "metric"]], indexes: [["lastSeen"]] },
-  { name: "resource_alert_service_state", columns: [c("id", "id"), c("serviceId", "varchar", { length: 64, notNull: true }), c("hostId", "int", { notNull: true }), c("metric", "varchar", { length: 16, notNull: true }), c("phase", "varchar", { length: 16, notNull: true }), c("since", "epoch", { notNull: true }), c("lastSeen", "epoch", { notNull: true }), c("peak", "int", { notNull: true })], unique: [["hostId", "serviceId"]], indexes: [["lastSeen"]] },
-  { name: "operations_alert_events", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("hostName", "varchar", { length: 255, notNull: true }), c("serviceId", "varchar", { length: 64 }), c("serviceName", "varchar", { length: 80 }), c("metric", "varchar", { length: 16, notNull: true }), c("type", "varchar", { length: 16, notNull: true }), c("value", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true })], indexes: [["createdAt"], ["hostId", "createdAt"]] },
+  { name: "host_probe_health", columns: [c("id", "id"), c("serviceId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("config", "text", { notNull: true }), c("hookCiphertext", "longtext"), c("state", "text"), c("updatedAt", "epoch", { notNull: true })], unique: [["serviceId"]], indexes: [["hostId"]] },
+  { name: "host_ip_switch_attempts", columns: [c("id", "id"), c("hostId", "idref", { notNull: true }), c("serviceId", "idref", { notNull: true }), c("incidentId", "varchar", { length: 64, notNull: true }), c("status", "varchar", { length: 40, notNull: true }), c("reason", "varchar", { length: 40 }), c("httpStatus", "int"), c("createdAt", "epoch", { notNull: true }), c("finishedAt", "epoch"), c("cooldownUntil", "epoch"), c("oldIp", "varchar", { length: 64 }), c("addressSnapshot", "text"), c("newIp", "varchar", { length: 64 }), c("acknowledged", "bool", { notNull: true, default: false })], unique: [["incidentId"]], indexes: [["hostId", "createdAt"], ["serviceId", "createdAt"], ["status", "createdAt"], ["createdAt", "id"]] },
+  { name: "operations_alert_state", columns: [c("id", "id"), c("hostId", "idref", { notNull: true }), c("metric", "varchar", { length: 16, notNull: true }), c("phase", "varchar", { length: 16, notNull: true }), c("since", "epoch", { notNull: true }), c("lastSeen", "epoch", { notNull: true }), c("peak", "int", { notNull: true })], unique: [["hostId", "metric"]], indexes: [["lastSeen"]] },
+  { name: "resource_alert_service_state", columns: [c("id", "id"), c("serviceId", "varchar", { length: 64, notNull: true }), c("hostId", "idref", { notNull: true }), c("metric", "varchar", { length: 16, notNull: true }), c("phase", "varchar", { length: 16, notNull: true }), c("since", "epoch", { notNull: true }), c("lastSeen", "epoch", { notNull: true }), c("peak", "int", { notNull: true })], unique: [["hostId", "serviceId"]], indexes: [["lastSeen"]] },
+  { name: "operations_alert_events", columns: [c("id", "id"), c("hostId", "idref", { notNull: true }), c("hostName", "varchar", { length: 255, notNull: true }), c("serviceId", "varchar", { length: 64 }), c("serviceName", "varchar", { length: 80 }), c("metric", "varchar", { length: 16, notNull: true }), c("type", "varchar", { length: 16, notNull: true }), c("value", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true })], indexes: [["createdAt"], ["hostId", "createdAt"]] },
   // Credentials deliberately do not travel with merge migrations: issue fresh tokens at the destination.
-  { name: "external_mcp_tokens", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("name", "varchar", { length: 80, notNull: true }), c("tokenHash", "varchar", { length: 64, notNull: true }), c("prefix", "varchar", { length: 20, notNull: true }), c("expiresAt", "epoch", { notNull: true }), c("createdAt", "epoch", { notNull: true }), c("lastUsedAt", "epoch")], unique: [["tokenHash"]], indexes: [["userId"], ["expiresAt"]] },
-  { name: "operations_traffic_daily", columns: [c("id", "id"), c("dayStart", "epoch", { notNull: true }), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("userId", "int", { notNull: true }), c("logicalRuleId", "int", { notNull: true }), c("resourceKey", "varchar", { length: 64, notNull: true }), c("ruleName", "varchar", { length: 255, notNull: true }), c("hostName", "varchar", { length: 255, notNull: true }), c("resourceName", "varchar", { length: 255, notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "bigint", { notNull: true, default: 0 })], unique: [["dayStart", "ruleId", "hostId", "userId", "resourceKey"]], indexes: [["dayStart", "userId"], ["logicalRuleId", "dayStart"], ["hostId", "dayStart"], ["resourceKey", "dayStart"]] },
-  { name: "operations_source_daily", columns: [c("id", "id"), c("dayStart", "epoch", { notNull: true }), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("ip", "varchar", { length: 64, notNull: true }), c("userId", "int", { notNull: true }), c("logicalRuleId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("unknownSamples", "bigint", { notNull: true, default: 0 }), c("knownSamples", "bigint", { notNull: true, default: 0 }), c("lastSeen", "epoch", { notNull: true })], unique: [["dayStart", "ruleId", "hostId", "ip"]], indexes: [["dayStart", "ip"], ["userId", "dayStart"], ["hostId", "dayStart"]] },
-  { name: "operations_source_status", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("status", "varchar", { length: 32, notNull: true }), c("lastSeen", "epoch", { notNull: true })], unique: [["hostId"]], indexes: [["lastSeen"]] },
+  { name: "external_mcp_tokens", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("name", "varchar", { length: 80, notNull: true }), c("tokenHash", "varchar", { length: 64, notNull: true }), c("prefix", "varchar", { length: 20, notNull: true }), c("expiresAt", "epoch", { notNull: true }), c("createdAt", "epoch", { notNull: true }), c("lastUsedAt", "epoch")], unique: [["tokenHash"]], indexes: [["userId"], ["expiresAt"]] },
+  { name: "operations_traffic_daily", columns: [c("id", "id"), c("dayStart", "epoch", { notNull: true }), c("ruleId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("userId", "idref", { notNull: true }), c("logicalRuleId", "idref", { notNull: true }), c("resourceKey", "varchar", { length: 64, notNull: true }), c("ruleName", "varchar", { length: 255, notNull: true }), c("hostName", "varchar", { length: 255, notNull: true }), c("resourceName", "varchar", { length: 255, notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "bigint", { notNull: true, default: 0 })], unique: [["dayStart", "ruleId", "hostId", "userId", "resourceKey"]], indexes: [["dayStart", "userId"], ["logicalRuleId", "dayStart"], ["hostId", "dayStart"], ["resourceKey", "dayStart"]] },
+  { name: "operations_source_daily", columns: [c("id", "id"), c("dayStart", "epoch", { notNull: true }), c("ruleId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("ip", "varchar", { length: 64, notNull: true }), c("userId", "idref", { notNull: true }), c("logicalRuleId", "idref", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("unknownSamples", "bigint", { notNull: true, default: 0 }), c("knownSamples", "bigint", { notNull: true, default: 0 }), c("lastSeen", "epoch", { notNull: true })], unique: [["dayStart", "ruleId", "hostId", "ip"]], indexes: [["dayStart", "ip"], ["userId", "dayStart"], ["hostId", "dayStart"]] },
+  { name: "operations_source_status", columns: [c("id", "id"), c("hostId", "idref", { notNull: true }), c("status", "varchar", { length: 32, notNull: true }), c("lastSeen", "epoch", { notNull: true })], unique: [["hostId"]], indexes: [["lastSeen"]] },
   { name: "operations_ip_geo", columns: [c("id", "id"), c("address", "varchar", { length: 64, notNull: true }), c("countryCode", "varchar", { length: 8, notNull: true }), c("countryName", "varchar", { length: 128 }), c("region", "varchar", { length: 128 }), c("city", "varchar", { length: 128 }), c("isp", "varchar", { length: 128 }), c("datasetVersion", "varchar", { length: 64, notNull: true }), c("expiresAt", "epoch", { notNull: true })], unique: [["address"]], indexes: [["expiresAt"]] },
   // Admin batch commands. Operational history kept 30 days; not migrated.
   { name: "command_batches", columns: [c("id", "id"), c("command", "longtext", { notNull: true }), c("timeoutSeconds", "int", { notNull: true }),
-    c("createdBy", "int"), c("createdByName", "varchar", { length: 255 }), c("hostCount", "int", { notNull: true }),
+    c("createdBy", "idref"), c("createdByName", "varchar", { length: 255 }), c("hostCount", "int", { notNull: true }),
     c("createdAt", "epoch", { notNull: true }), c("cancelledAt", "epoch")], indexes: [["createdAt"]] },
-  { name: "command_batch_results", columns: [c("id", "id"), c("batchId", "int", { notNull: true }), c("hostId", "int", { notNull: true }),
+  { name: "command_batch_results", columns: [c("id", "id"), c("batchId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }),
     c("hostName", "varchar", { length: 255, notNull: true }), c("taskId", "varchar", { length: 64, notNull: true }),
     c("status", "varchar", { length: 16, notNull: true }), c("exitCode", "int"), c("durationMs", "int"), c("output", "longtext"),
     c("outputTruncated", "bool", { notNull: true, default: false }), c("startedAt", "epoch"), c("finishedAt", "epoch"),
     c("deadlineAt", "epoch", { notNull: true }), c("updatedAt", "epoch", { notNull: true })],
     unique: [["taskId"]], indexes: [["batchId"], ["hostId", "status"], ["status", "deadlineAt"]] },
   // Per-host command run after an Agent install/upgrade, and its last result.
-  { name: "host_install_hooks", columns: [c("id", "id"), c("hostId", "int", { notNull: true }),
+  { name: "host_install_hooks", columns: [c("id", "id"), c("hostId", "idref", { notNull: true }),
     c("mode", "varchar", { length: 16, notNull: true, default: "inherit" }), c("command", "longtext"),
     c("lastRunAt", "epoch"), c("lastRunMode", "varchar", { length: 16 }), c("lastAgentVersion", "varchar", { length: 32 }),
     c("lastSource", "varchar", { length: 16 }), c("lastExitCode", "int"), c("lastTimedOut", "bool", { notNull: true, default: false }),
     c("lastDurationMs", "int"), c("lastOutput", "longtext"), c("lastOutputTruncated", "bool", { notNull: true, default: false }),
     c("updatedAt", "epoch", { notNull: true })], unique: [["hostId"]] },
-  { name: "host_availability_intervals", columns: [c("id", "id"), c("observationKey", "varchar", { length: 36, notNull: true }), c("hostId", "int", { notNull: true }), c("online", "int", { notNull: true }), c("offlineIncident", "int", { notNull: true, default: 0 }), c("startAt", "epoch", { notNull: true }), c("endAt", "epoch", { notNull: true })], unique: [["observationKey"]], indexes: [["hostId", "startAt", "id"], ["endAt", "id"]] },
-  { name: "affiliate_accounts", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("availableCents", "bigint", { notNull: true, default: 0 }), c("blocked", "bool", { notNull: true, default: false }), c("rateBps", "int"), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId"]] },
-  { name: "affiliate_codes", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("code", "varchar", { length: 32, notNull: true }), c("active", "bool", { notNull: true, default: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["code"]], indexes: [["userId"]] },
-  { name: "affiliate_referrals", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("affiliateUserId", "int", { notNull: true }), c("codeId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId"]], indexes: [["affiliateUserId"]] },
-  { name: "affiliate_commissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("referredUserId", "int", { notNull: true }), c("orderNo", "varchar", { length: 128, notNull: true }), c("orderAmountCents", "bigint", { notNull: true }), c("amountCents", "bigint", { notNull: true }), c("rateBps", "int", { notNull: true }), c("status", "varchar", { length: 24, notNull: true, default: "pending" }), c("confirmAt", "epoch", { notNull: true }), c("reason", "text"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("settledAt", "epoch")], unique: [["orderNo"]], indexes: [["userId", "status", "confirmAt"], ["referredUserId"]] },
-  { name: "affiliate_withdrawals", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("amountCents", "bigint", { notNull: true }), c("method", "varchar", { length: 24, notNull: true }), c("account", "text", { notNull: true }), c("payee", "varchar", { length: 120, notNull: true }), c("status", "varchar", { length: 24, notNull: true, default: "pending" }), c("note", "text"), c("operatorUserId", "int"), c("requestKey", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("reviewedAt", "epoch")], unique: [["userId", "requestKey"]], indexes: [["userId", "status"]] },
-  { name: "affiliate_ledger", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("type", "varchar", { length: 32, notNull: true }), c("amountCents", "bigint", { notNull: true }), c("balanceAfterCents", "bigint", { notNull: true }), c("reference", "varchar", { length: 128, notNull: true }), c("operatorUserId", "int"), c("note", "text"), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "type", "reference"]], indexes: [["userId", "createdAt"]] },
+  { name: "host_availability_intervals", columns: [c("id", "id"), c("observationKey", "varchar", { length: 36, notNull: true }), c("hostId", "idref", { notNull: true }), c("online", "int", { notNull: true }), c("offlineIncident", "int", { notNull: true, default: 0 }), c("startAt", "epoch", { notNull: true }), c("endAt", "epoch", { notNull: true })], unique: [["observationKey"]], indexes: [["hostId", "startAt", "id"], ["endAt", "id"]] },
+  { name: "affiliate_accounts", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("availableCents", "bigint", { notNull: true, default: 0 }), c("blocked", "bool", { notNull: true, default: false }), c("rateBps", "int"), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId"]] },
+  { name: "affiliate_codes", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("code", "varchar", { length: 32, notNull: true }), c("active", "bool", { notNull: true, default: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["code"]], indexes: [["userId"]] },
+  { name: "affiliate_referrals", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("affiliateUserId", "idref", { notNull: true }), c("codeId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId"]], indexes: [["affiliateUserId"]] },
+  { name: "affiliate_commissions", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("referredUserId", "idref", { notNull: true }), c("orderNo", "varchar", { length: 128, notNull: true }), c("orderAmountCents", "bigint", { notNull: true }), c("amountCents", "bigint", { notNull: true }), c("rateBps", "int", { notNull: true }), c("status", "varchar", { length: 24, notNull: true, default: "pending" }), c("confirmAt", "epoch", { notNull: true }), c("reason", "text"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("settledAt", "epoch")], unique: [["orderNo"]], indexes: [["userId", "status", "confirmAt"], ["referredUserId"]] },
+  { name: "affiliate_withdrawals", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("amountCents", "bigint", { notNull: true }), c("method", "varchar", { length: 24, notNull: true }), c("account", "text", { notNull: true }), c("payee", "varchar", { length: 120, notNull: true }), c("status", "varchar", { length: 24, notNull: true, default: "pending" }), c("note", "text"), c("operatorUserId", "idref"), c("requestKey", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("reviewedAt", "epoch")], unique: [["userId", "requestKey"]], indexes: [["userId", "status"]] },
+  { name: "affiliate_ledger", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("type", "varchar", { length: 32, notNull: true }), c("amountCents", "bigint", { notNull: true }), c("balanceAfterCents", "bigint", { notNull: true }), c("reference", "varchar", { length: 128, notNull: true }), c("operatorUserId", "idref"), c("note", "text"), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "type", "reference"]], indexes: [["userId", "createdAt"]] },
   {
     name: "support_tickets",
     columns: [
-      c("id", "id"), c("userId", "int", { notNull: true }), c("title", "varchar", { length: 160, notNull: true }),
+      c("id", "id"), c("userId", "idref", { notNull: true }), c("title", "varchar", { length: 160, notNull: true }),
       c("status", "varchar", { length: 24, notNull: true, default: "open" }), c("priority", "varchar", { length: 16, notNull: true, default: "normal" }),
       c("category", "varchar", { length: 24, notNull: true, default: "technical" }), c("serviceType", "varchar", { length: 24 }),
-      c("serviceId", "int"), c("serviceName", "text"), c("assignedTo", "int"),
+      c("serviceId", "idref"), c("serviceName", "text"), c("assignedTo", "idref"),
       c("version", "int", { notNull: true, default: 1 }), c("publicVersion", "int", { notNull: true, default: 1 }),
       c("rating", "int"), c("ratingComment", "text"), c("firstResponseAt", "epoch"), c("resolvedAt", "epoch"), c("closedAt", "epoch"),
       c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" }),
@@ -252,7 +252,7 @@ const tables: TableDef[] = [
   {
     name: "support_ticket_messages",
     columns: [
-      c("id", "id"), c("ticketId", "int", { notNull: true }), c("authorId", "int", { notNull: true }),
+      c("id", "id"), c("ticketId", "idref", { notNull: true }), c("authorId", "idref", { notNull: true }),
       c("authorName", "varchar", { length: 160, notNull: true }), c("authorRole", "varchar", { length: 16, notNull: true }),
       c("kind", "varchar", { length: 16, notNull: true, default: "reply" }), c("visibility", "varchar", { length: 16, notNull: true, default: "public" }),
       c("content", "longtext", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
@@ -261,14 +261,14 @@ const tables: TableDef[] = [
   {
     name: "support_ticket_attachments",
     columns: [
-      c("id", "id"), c("ticketId", "int", { notNull: true }), c("messageId", "int", { notNull: true }),
+      c("id", "id"), c("ticketId", "idref", { notNull: true }), c("messageId", "idref", { notNull: true }),
       c("name", "varchar", { length: 160, notNull: true }), c("mime", "varchar", { length: 64, notNull: true }),
-      c("size", "int", { notNull: true }), c("base64", "longtext", { notNull: true }),
+      c("size", "bigint", { notNull: true }), c("base64", "longtext", { notNull: true }),
     ], indexes: [["ticketId"], ["messageId"]],
   },
   {
     name: "support_ticket_reads",
-    columns: [c("id", "id"), c("ticketId", "int", { notNull: true }), c("userId", "int", { notNull: true }), c("version", "int", { notNull: true, default: 0 })],
+    columns: [c("id", "id"), c("ticketId", "idref", { notNull: true }), c("userId", "idref", { notNull: true }), c("version", "int", { notNull: true, default: 0 })],
     unique: [["ticketId", "userId"]], indexes: [["userId"]],
   },
   {
@@ -278,16 +278,16 @@ const tables: TableDef[] = [
   { name: "ai_bot_workflows", columns: [c("id", "varchar", { length: 96, notNull: true }), c("scopeKey", "varchar", { length: 64, notNull: true }), c("status", "varchar", { length: 32, notNull: true }), c("payload", "longtext", { notNull: true }), c("result", "longtext"), c("updatedAt", "bigint", { notNull: true })], unique: [["id"]], indexes: [["scopeKey"], ["status", "updatedAt"]] },
   {
     name: "agent_installations",
-    columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("installationId", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })],
+    columns: [c("id", "id"), c("hostId", "idref", { notNull: true }), c("installationId", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })],
     unique: [["hostId", "installationId"]],
   },
   {
     name: "probe_counter_snapshots",
     columns: [
       c("id", "id"), c("kind", "varchar", { length: 16, notNull: true }),
-      c("refId", "int", { notNull: true }), c("hostId", "int", { notNull: true }),
+      c("refId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }),
       c("probeKey", "varchar", { length: 64, notNull: true }), c("epoch", "varchar", { length: 64, notNull: true }),
-      c("totalCount", "int", { notNull: true }), c("totalSuccesses", "int", { notNull: true }),
+      c("totalCount", "bigint", { notNull: true }), c("totalSuccesses", "bigint", { notNull: true }),
       c("batchCount", "int", { notNull: true }), c("batchSuccesses", "int", { notNull: true }),
       c("epochStartedAt", "bigint"), c("countDelta", "int"), c("successDelta", "int"), c("latencyMs", "int"),
       c("recordedAt", "epoch", { notNull: true, default: "now" }),
@@ -297,10 +297,10 @@ const tables: TableDef[] = [
   },
   {
     name: "probe_counter_heads",
-    columns: [c("kind", "varchar", { length: 16, notNull: true }), c("refId", "int", { notNull: true }),
-      c("hostId", "int", { notNull: true }), c("probeKey", "varchar", { length: 64, notNull: true }),
+    columns: [c("kind", "varchar", { length: 16, notNull: true }), c("refId", "idref", { notNull: true }),
+      c("hostId", "idref", { notNull: true }), c("probeKey", "varchar", { length: 64, notNull: true }),
       c("epoch", "varchar", { length: 64, notNull: true }), c("epochStartedAt", "bigint", { notNull: true }),
-      c("totalCount", "int", { notNull: true }), c("totalSuccesses", "int", { notNull: true }),
+      c("totalCount", "bigint", { notNull: true }), c("totalSuccesses", "bigint", { notNull: true }),
       c("recordedAt", "epoch", { notNull: true })],
     unique: [["hostId", "kind", "refId", "probeKey"]], indexes: [["recordedAt"]],
   },
@@ -347,7 +347,7 @@ const tables: TableDef[] = [
   {
     name: "auth_sessions",
     columns: [
-      c("id", "id"), c("sid", "varchar", { length: 80, notNull: true }), c("userId", "int", { notNull: true }),
+      c("id", "id"), c("sid", "varchar", { length: 80, notNull: true }), c("userId", "idref", { notNull: true }),
       c("kind", "varchar", { length: 32, notNull: true, default: "browser" }), c("expiresAt", "epoch", { notNull: true }),
       c("revokedAt", "epoch"), c("revokeReason", "varchar", { length: 64 }),
       c("createdAt", "epoch", { notNull: true, default: "now" }), c("lastSeenAt", "epoch", { notNull: true, default: "now" }),
@@ -397,7 +397,7 @@ const tables: TableDef[] = [
       c("portRangeStart", "int"), c("portRangeEnd", "int"), c("portAllowlist", "text"),
       c("blockHttp", "bool", { notNull: true, default: false }), c("blockSocks", "bool", { notNull: true, default: false }),
       c("blockTls", "bool", { notNull: true, default: false }), c("isOnline", "bool", { notNull: true, default: false }),
-      c("lastHeartbeat", "epoch"), c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
+      c("lastHeartbeat", "epoch"), c("userId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
       c("updatedAt", "epoch", { notNull: true, default: "now" }),
     ],
     indexes: [
@@ -413,7 +413,7 @@ const tables: TableDef[] = [
     name: "host_groups",
     columns: [
       c("id", "id"), c("name", "text", { notNull: true }), c("isEnabled", "bool", { notNull: true, default: true }),
-      c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "int", { notNull: true }),
+      c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "idref", { notNull: true }),
       c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" }),
     ],
     indexes: [["userId", "sortOrder"], ["userId", "createdAt"], ["isEnabled"]],
@@ -421,7 +421,7 @@ const tables: TableDef[] = [
   {
     name: "host_group_members",
     columns: [
-      c("id", "id"), c("groupId", "int", { notNull: true }), c("hostId", "int", { notNull: true }),
+      c("id", "id"), c("groupId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }),
       c("sortOrder", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }),
     ],
     unique: [["groupId", "hostId"]],
@@ -430,7 +430,7 @@ const tables: TableDef[] = [
   {
     name: "rule_groups",
     columns: [
-      c("id", "id"), c("userId", "int", { notNull: true }), c("name", "varchar", { length: 64, notNull: true }),
+      c("id", "id"), c("userId", "idref", { notNull: true }), c("name", "varchar", { length: 64, notNull: true }),
       c("sortOrder", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }),
     ],
     unique: [["userId", "name"]],
@@ -438,18 +438,18 @@ const tables: TableDef[] = [
   },
   {
     name: "rule_group_members",
-    columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("ruleId", "int", { notNull: true }), c("groupId", "int", { notNull: true })],
+    columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("ruleId", "idref", { notNull: true }), c("groupId", "idref", { notNull: true })],
     unique: [["userId", "ruleId", "groupId"]],
     indexes: [["userId", "groupId", "ruleId"], ["ruleId"]],
   },
   {
     name: "forward_rules",
     columns: [
-      c("id", "id"), c("hostId", "int", { notNull: true }), c("name", "text", { notNull: true }),
+      c("id", "id"), c("hostId", "idref", { notNull: true }), c("name", "text", { notNull: true }),
       c("forwardType", "varchar", { length: 32, notNull: true, default: "iptables" }), c("protocol", "varchar", { length: 16, notNull: true, default: "both" }),
       c("gostMode", "varchar", { length: 32, notNull: true, default: "direct" }), c("gostRelayHost", "text"), c("gostRelayPort", "int"),
-      c("tunnelId", "int"), c("tunnelExitPort", "int"),
-      c("forwardGroupId", "int"), c("forwardGroupRuleId", "int"), c("forwardGroupMemberId", "int"),
+      c("tunnelId", "idref"), c("tunnelExitPort", "int"),
+      c("forwardGroupId", "idref"), c("forwardGroupRuleId", "idref"), c("forwardGroupMemberId", "idref"),
       c("isForwardGroupTemplate", "bool", { notNull: true, default: false }),
       c("sourcePort", "int", { notNull: true }), c("sni", "text"), c("sniSplitterPort", "int"),
       c("maxConnections", "int", { notNull: true, default: 0 }),
@@ -480,7 +480,7 @@ const tables: TableDef[] = [
       c("isRunning", "bool", { notNull: true, default: false }), c("pendingDelete", "bool", { notNull: true, default: false }), c("deleteSettlementPending", "bool", { notNull: true, default: false }),
       c("runtimeDiagnostic", "text"),
       c("sortOrder", "int", { notNull: true, default: 0 }),
-      c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
+      c("userId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
       c("updatedAt", "epoch", { notNull: true, default: "now" }),
     ],
     indexes: [["hostId"], ["hostId", "createdAt"], ["hostId", "sourcePort", "pendingDelete", "isEnabled"], ["hostId", "sourcePort", "sni"], ["userId"], ["userId", "sortOrder"], ["userId", "createdAt"], ["userId", "pendingDelete", "createdAt"], ["tunnelId"], ["forwardGroupId"], ["forwardGroupId", "isForwardGroupTemplate", "pendingDelete"], ["forwardGroupRuleId"], ["forwardGroupRuleId", "pendingDelete"], ["forwardGroupMemberId"], ["forwardGroupMemberId", "pendingDelete"], ["sniSplitterPort"]],
@@ -489,7 +489,7 @@ const tables: TableDef[] = [
     name: "forward_groups",
     columns: [
       c("id", "id"), c("name", "text", { notNull: true }), c("remark", "text"), c("groupType", "varchar", { length: 32, notNull: true, default: "host" }),
-      c("groupMode", "varchar", { length: 32, notNull: true, default: "failover" }), c("exitStrategy", "varchar", { length: 32, notNull: true, default: "round_robin" }), c("entryGroupId", "int"),
+      c("groupMode", "varchar", { length: 32, notNull: true, default: "failover" }), c("exitStrategy", "varchar", { length: 32, notNull: true, default: "round_robin" }), c("entryGroupId", "idref"),
       c("forwardType", "varchar", { length: 32, notNull: true, default: "iptables" }), c("failoverRuntimeInheritanceEnabled", "bool", { notNull: true, default: false }), c("domain", "text"),
       c("recordType", "varchar", { length: 16, notNull: true, default: "A" }), c("sourcePort", "int", { notNull: true, default: 1 }),
       c("protocol", "varchar", { length: 16, notNull: true, default: "both" }), c("targetIp", "text", { notNull: true }),
@@ -506,10 +506,10 @@ const tables: TableDef[] = [
       c("recoverSeconds", "int", { notNull: true, default: 120 }), c("chinaHealthCheckEnabled", "bool", { notNull: true, default: false }), c("chinaHealthCheckTarget", "text"),
       c("telegramSwitchNotifyEnabled", "bool", { notNull: true, default: false }),
       c("ddnsAutoResolveEnabled", "bool", { notNull: true, default: true }), c("autoFailback", "bool", { notNull: true, default: true }),
-      c("isEnabled", "bool", { notNull: true, default: true }), c("activeMemberId", "int"), c("lastDdnsValue", "text"),
-      c("manualTakeoverMemberId", "int"), c("manualTakeoverToken", "varchar", { length: 64 }), c("lastDdnsTtl", "int"),
+      c("isEnabled", "bool", { notNull: true, default: true }), c("activeMemberId", "idref"), c("lastDdnsValue", "text"),
+      c("manualTakeoverMemberId", "idref"), c("manualTakeoverToken", "varchar", { length: 64 }), c("lastDdnsTtl", "int"),
       c("lastDdnsAt", "epoch"), c("lastFailoverAt", "epoch"), c("lastStatus", "varchar", { length: 32, notNull: true, default: "unknown" }),
-      c("lastMessage", "text"), c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
+      c("lastMessage", "text"), c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
       c("updatedAt", "epoch", { notNull: true, default: "now" }),
     ],
     indexes: [["userId"], ["userId", "sortOrder"], ["userId", "createdAt"], ["isEnabled"], ["activeMemberId"], ["entryGroupId"]],
@@ -517,8 +517,8 @@ const tables: TableDef[] = [
   {
     name: "forward_group_members",
     columns: [
-      c("id", "id"), c("groupId", "int", { notNull: true }), c("memberType", "varchar", { length: 32, notNull: true }),
-      c("hostId", "int"), c("tunnelId", "int"), c("connectHost", "text"), c("priority", "int", { notNull: true, default: 0 }), c("ruleId", "int"),
+      c("id", "id"), c("groupId", "idref", { notNull: true }), c("memberType", "varchar", { length: 32, notNull: true }),
+      c("hostId", "idref"), c("tunnelId", "idref"), c("connectHost", "text"), c("priority", "int", { notNull: true, default: 0 }), c("ruleId", "idref"),
       c("syncDiagnostic", "text"),
       c("isEnabled", "bool", { notNull: true, default: true }), c("healthStatus", "varchar", { length: 32, notNull: true, default: "unknown" }),
       c("lastLatencyMs", "int"), c("chinaHealthStatus", "varchar", { length: 32, notNull: true, default: "unknown" }), c("chinaHealthLatencyMs", "int"), c("chinaHealthCheckedAt", "epoch"), c("failureSince", "epoch"), c("healthySince", "epoch"), c("lastCheckedAt", "epoch"),
@@ -529,7 +529,7 @@ const tables: TableDef[] = [
   {
     name: "forward_group_retirements",
     columns: [
-      c("id", "id"), c("groupId", "int", { notNull: true }), c("memberId", "int", { notNull: true }), c("hostId", "int", { notNull: true }),
+      c("id", "id"), c("groupId", "idref", { notNull: true }), c("memberId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }),
       c("ruleIds", "text", { notNull: true }), c("provider", "varchar", { length: 64, notNull: true }), c("domain", "text", { notNull: true }),
       c("recordType", "varchar", { length: 16, notNull: true }), c("oldValue", "text", { notNull: true }),
       c("startedAt", "bigint", { notNull: true }), c("fallbackDeadlineAt", "bigint", { notNull: true }), c("oldTtl", "int", { notNull: true }),
@@ -541,7 +541,7 @@ const tables: TableDef[] = [
   {
     name: "forward_group_events",
     columns: [
-      c("id", "id"), c("groupId", "int", { notNull: true }), c("memberId", "int"),
+      c("id", "id"), c("groupId", "idref", { notNull: true }), c("memberId", "idref"),
       c("type", "varchar", { length: 32, notNull: true }), c("message", "text"),
       c("createdAt", "epoch", { notNull: true, default: "now" }),
     ],
@@ -550,8 +550,8 @@ const tables: TableDef[] = [
   {
     name: "tunnels",
     columns: [
-      c("id", "id"), c("name", "text", { notNull: true }), c("entryGroupId", "int"), c("exitGroupId", "int"), c("entryHostId", "int", { notNull: true }),
-      c("exitHostId", "int", { notNull: true }), c("mode", "varchar", { length: 32, notNull: true, default: "tls" }),
+      c("id", "id"), c("name", "text", { notNull: true }), c("entryGroupId", "idref"), c("exitGroupId", "idref"), c("entryHostId", "idref", { notNull: true }),
+      c("exitHostId", "idref", { notNull: true }), c("mode", "varchar", { length: 32, notNull: true, default: "tls" }),
       c("relayMode", "varchar", { length: 16, notNull: true, default: "chain" }),
       c("forwardxVersion", "varchar", { length: 8, notNull: true, default: "v1" }), c("certDomain", "text"),
       c("connectionDirection", "varchar", { length: 8, notNull: true, default: "forward" }),
@@ -581,57 +581,57 @@ const tables: TableDef[] = [
       c("isEnabled", "bool", { notNull: true, default: true }), c("disabledByGroup", "bool", { notNull: true, default: false }),
       c("isRunning", "bool", { notNull: true, default: false }),
       c("lastLatencyMs", "int"), c("lastTestStatus", "text"), c("lastTestMessage", "longtext"), c("lastTestAt", "epoch"),
-      c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
+      c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
       c("updatedAt", "epoch", { notNull: true, default: "now" }),
     ],
     indexes: [["entryGroupId"], ["exitGroupId"], ["entryHostId"], ["exitHostId"], ["userId"], ["userId", "sortOrder"], ["userId", "createdAt"]],
   },
-  { name: "tunnel_exit_nodes", columns: [c("id", "id"), c("tunnelId", "int", { notNull: true }), c("seq", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("listenPort", "int", { notNull: true }), c("mimicPort", "int", { notNull: true, default: 0 }), c("connectHost", "text"), c("isEnabled", "bool", { notNull: true, default: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["tunnelId", "seq"]], indexes: [["tunnelId"], ["hostId"], ["hostId", "listenPort"]] },
-  { name: "tunnel_hops", columns: [c("id", "id"), c("tunnelId", "int", { notNull: true }), c("seq", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("listenPort", "int", { notNull: true, default: 0 }), c("mimicPort", "int", { notNull: true, default: 0 }), c("connectHost", "text")], unique: [["tunnelId", "seq"]], indexes: [["tunnelId"], ["hostId"]] },
-  { name: "forward_rule_tunnel_exits", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("tunnelId", "int", { notNull: true }), c("exitNodeId", "int", { notNull: true }), c("exitSeq", "int", { notNull: true }), c("exitHostId", "int", { notNull: true }), c("tunnelExitPort", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["ruleId", "exitNodeId"], ["ruleId", "exitSeq"]], indexes: [["ruleId"], ["tunnelId"], ["exitHostId"], ["exitHostId", "tunnelExitPort"]] },
-  { name: "host_metrics", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("cpuUsage", "int"), c("load1", "real"), c("load5", "real"), c("load15", "real"), c("memoryUsage", "int"), c("memoryUsed", "bigint"), c("swapUsage", "int"), c("swapUsed", "bigint"), c("swapTotal", "bigint"), c("networkIn", "bigint"), c("networkOut", "bigint"), c("diskUsage", "int"), c("diskUsed", "bigint"), c("diskTotal", "bigint"), c("uptime", "bigint"), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["hostId", "recordedAt"], ["recordedAt", "hostId"]] },
-  { name: "host_traffic_counters", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("lastSystemIn", "bigint"), c("lastSystemOut", "bigint"), c("lastDeltaIn", "bigint", { notNull: true, default: 0 }), c("lastDeltaOut", "bigint", { notNull: true, default: 0 }), c("lastReportedAt", "epoch"), c("resetAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["hostId"]], indexes: [["updatedAt"], ["lastReportedAt"]] },
-  { name: "user_traffic_counters", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["userId"]], indexes: [["updatedAt"]] },
-  { name: "forward_rule_traffic_counters", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("userId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["ruleId", "hostId"]], indexes: [["userId"], ["ruleId"], ["hostId"], ["updatedAt"]] },
-  { name: "traffic_stats", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "recordedAt"], ["hostId", "recordedAt"], ["recordedAt", "ruleId"], ["recordedAt", "hostId"]] },
-  { name: "traffic_stat_buckets", columns: [c("id", "id"), c("bucketStart", "epoch", { notNull: true }), c("bucketMinutes", "int", { notNull: true, default: 30 }), c("userId", "int", { notNull: true }), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "int", { notNull: true, default: 0 }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["bucketStart", "bucketMinutes", "ruleId", "hostId"]], indexes: [["userId", "bucketStart"], ["bucketStart", "userId"], ["bucketMinutes", "bucketStart"], ["bucketMinutes", "userId", "bucketStart"], ["bucketMinutes", "ruleId", "bucketStart"], ["bucketMinutes", "hostId", "bucketStart"], ["ruleId", "bucketStart"], ["hostId", "bucketStart"]] },
-  { name: "agent_traffic_reports", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("producerId", "varchar", { length: 128 }), c("reportId", "varchar", { length: 128, notNull: true }), c("receivedAt", "epoch", { notNull: true, default: "now" })], unique: [["hostId", "reportId"], ["hostId", "producerId"]], indexes: [["receivedAt"]] },
-  { name: "tunnel_latency_stats", columns: [c("id", "id"), c("tunnelId", "int", { notNull: true }), c("seriesKey", "varchar", { length: 64 }), c("seriesLabel", "text"), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["tunnelId", "recordedAt"], ["tunnelId", "seriesKey", "recordedAt"], ["recordedAt", "tunnelId"]] },
-  { name: "forward_group_latency_stats", columns: [c("id", "id"), c("groupId", "int", { notNull: true }), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["groupId", "recordedAt"], ["recordedAt", "groupId"]] },
-  { name: "host_probe_services", columns: [c("id", "id"), c("name", "text", { notNull: true }), c("method", "varchar", { length: 16, notNull: true, default: "tcping" }), c("targetIp", "text", { notNull: true }), c("targetPort", "int"), c("targetUrl", "text"), c("timeoutSeconds", "int", { notNull: true, default: 5 }), c("expectedStatus", "int", { notNull: true, default: 200 }), c("hostScope", "varchar", { length: 16, notNull: true, default: "all" }), c("hostIds", "text"), c("excludeHostIds", "text"), c("intervalSeconds", "int", { notNull: true, default: 30 }), c("isEnabled", "bool", { notNull: true, default: true }), c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "sortOrder"], ["userId", "createdAt"], ["isEnabled"], ["hostScope"]] },
-  { name: "host_probe_service_stats", columns: [c("id", "id"), c("serviceId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["serviceId", "recordedAt"], ["hostId", "recordedAt"], ["recordedAt", "serviceId"], ["serviceId", "hostId", "recordedAt"], ["serviceId", "id"], ["serviceId", "hostId", "id"]] },
+  { name: "tunnel_exit_nodes", columns: [c("id", "id"), c("tunnelId", "idref", { notNull: true }), c("seq", "int", { notNull: true }), c("hostId", "idref", { notNull: true }), c("listenPort", "int", { notNull: true }), c("mimicPort", "int", { notNull: true, default: 0 }), c("connectHost", "text"), c("isEnabled", "bool", { notNull: true, default: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["tunnelId", "seq"]], indexes: [["tunnelId"], ["hostId"], ["hostId", "listenPort"]] },
+  { name: "tunnel_hops", columns: [c("id", "id"), c("tunnelId", "idref", { notNull: true }), c("seq", "int", { notNull: true }), c("hostId", "idref", { notNull: true }), c("listenPort", "int", { notNull: true, default: 0 }), c("mimicPort", "int", { notNull: true, default: 0 }), c("connectHost", "text")], unique: [["tunnelId", "seq"]], indexes: [["tunnelId"], ["hostId"]] },
+  { name: "forward_rule_tunnel_exits", columns: [c("id", "id"), c("ruleId", "idref", { notNull: true }), c("tunnelId", "idref", { notNull: true }), c("exitNodeId", "idref", { notNull: true }), c("exitSeq", "int", { notNull: true }), c("exitHostId", "idref", { notNull: true }), c("tunnelExitPort", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["ruleId", "exitNodeId"], ["ruleId", "exitSeq"]], indexes: [["ruleId"], ["tunnelId"], ["exitHostId"], ["exitHostId", "tunnelExitPort"]] },
+  { name: "host_metrics", columns: [c("id", "id"), c("hostId", "idref", { notNull: true }), c("cpuUsage", "int"), c("load1", "real"), c("load5", "real"), c("load15", "real"), c("memoryUsage", "int"), c("memoryUsed", "bigint"), c("swapUsage", "int"), c("swapUsed", "bigint"), c("swapTotal", "bigint"), c("networkIn", "bigint"), c("networkOut", "bigint"), c("diskUsage", "int"), c("diskUsed", "bigint"), c("diskTotal", "bigint"), c("uptime", "bigint"), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["hostId", "recordedAt"], ["recordedAt", "hostId"]] },
+  { name: "host_traffic_counters", columns: [c("id", "id"), c("hostId", "idref", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("lastSystemIn", "bigint"), c("lastSystemOut", "bigint"), c("lastDeltaIn", "bigint", { notNull: true, default: 0 }), c("lastDeltaOut", "bigint", { notNull: true, default: 0 }), c("lastReportedAt", "epoch"), c("resetAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["hostId"]], indexes: [["updatedAt"], ["lastReportedAt"]] },
+  { name: "user_traffic_counters", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "bigint", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["userId"]], indexes: [["updatedAt"]] },
+  { name: "forward_rule_traffic_counters", columns: [c("id", "id"), c("ruleId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("userId", "idref", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "bigint", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["ruleId", "hostId"]], indexes: [["userId"], ["ruleId"], ["hostId"], ["updatedAt"]] },
+  { name: "traffic_stats", columns: [c("id", "id"), c("ruleId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "bigint", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "recordedAt"], ["hostId", "recordedAt"], ["recordedAt", "ruleId"], ["recordedAt", "hostId"]] },
+  { name: "traffic_stat_buckets", columns: [c("id", "id"), c("bucketStart", "epoch", { notNull: true }), c("bucketMinutes", "int", { notNull: true, default: 30 }), c("userId", "idref", { notNull: true }), c("ruleId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "bigint", { notNull: true, default: 0 }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["bucketStart", "bucketMinutes", "ruleId", "hostId"]], indexes: [["userId", "bucketStart"], ["bucketStart", "userId"], ["bucketMinutes", "bucketStart"], ["bucketMinutes", "userId", "bucketStart"], ["bucketMinutes", "ruleId", "bucketStart"], ["bucketMinutes", "hostId", "bucketStart"], ["ruleId", "bucketStart"], ["hostId", "bucketStart"]] },
+  { name: "agent_traffic_reports", columns: [c("id", "id"), c("hostId", "idref", { notNull: true }), c("producerId", "varchar", { length: 128 }), c("reportId", "varchar", { length: 128, notNull: true }), c("receivedAt", "epoch", { notNull: true, default: "now" })], unique: [["hostId", "reportId"], ["hostId", "producerId"]], indexes: [["receivedAt"]] },
+  { name: "tunnel_latency_stats", columns: [c("id", "id"), c("tunnelId", "idref", { notNull: true }), c("seriesKey", "varchar", { length: 64 }), c("seriesLabel", "text"), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["tunnelId", "recordedAt"], ["tunnelId", "seriesKey", "recordedAt"], ["recordedAt", "tunnelId"]] },
+  { name: "forward_group_latency_stats", columns: [c("id", "id"), c("groupId", "idref", { notNull: true }), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["groupId", "recordedAt"], ["recordedAt", "groupId"]] },
+  { name: "host_probe_services", columns: [c("id", "id"), c("name", "text", { notNull: true }), c("method", "varchar", { length: 16, notNull: true, default: "tcping" }), c("targetIp", "text", { notNull: true }), c("targetPort", "int"), c("targetUrl", "text"), c("timeoutSeconds", "int", { notNull: true, default: 5 }), c("expectedStatus", "int", { notNull: true, default: 200 }), c("hostScope", "varchar", { length: 16, notNull: true, default: "all" }), c("hostIds", "text"), c("excludeHostIds", "text"), c("intervalSeconds", "int", { notNull: true, default: 30 }), c("isEnabled", "bool", { notNull: true, default: true }), c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "sortOrder"], ["userId", "createdAt"], ["isEnabled"], ["hostScope"]] },
+  { name: "host_probe_service_stats", columns: [c("id", "id"), c("serviceId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["serviceId", "recordedAt"], ["hostId", "recordedAt"], ["recordedAt", "serviceId"], ["serviceId", "hostId", "recordedAt"], ["serviceId", "id"], ["serviceId", "hostId", "id"]] },
   { name: "ip_geo_cache", columns: [c("id", "id"), c("address", "varchar", { length: 253, notNull: true }), c("resolvedAddress", "varchar", { length: 64, notNull: true }), c("geoCountryCode", "varchar", { length: 8, notNull: true }), c("geoCountryName", "text"), c("geoRegion", "text"), c("geoEmoji", "varchar", { length: 16 }), c("geoLatitudeMicro", "int"), c("geoLongitudeMicro", "int"), c("provider", "varchar", { length: 32, notNull: true, default: "ipapi.co" }), c("fetchedAt", "epoch", { notNull: true, default: "now" }), c("expiresAt", "epoch", { notNull: true })], unique: [["address"]], indexes: [["resolvedAddress"], ["expiresAt"]] },
-  { name: "agent_tokens", columns: [c("id", "id"), c("token", "text", { notNull: true }), c("discoveryRegistrationId", "varchar", { length: 64 }), c("firstOnlineAt", "epoch"), c("hostId", "int"), c("description", "text"), c("registrationMode", "varchar", { length: 16, notNull: true, default: "single" }), c("maxRegistrations", "int", { notNull: true, default: 1 }), c("registrationExpiresAt", "epoch"), c("usedRegistrations", "int", { notNull: true, default: 0 }), c("isUsed", "bool", { notNull: true, default: false }), c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["token"], ["discoveryRegistrationId"]], indexes: [["userId"], ["userId", "sortOrder"]] },
-  { name: "tcping_stats", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("healthStatus", "varchar", { length: 16 }), c("healthPending", "bool", { notNull: true, default: false }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "recordedAt"], ["hostId", "recordedAt"], ["recordedAt", "ruleId"], ["recordedAt", "hostId"]] },
-  { name: "forward_tests", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("userId", "int", { notNull: true }), c("status", "varchar", { length: 32, notNull: true, default: "pending" }), c("listenOk", "bool", { notNull: true, default: false }), c("targetReachable", "bool", { notNull: true, default: false }), c("forwardOk", "bool", { notNull: true, default: false }), c("latencyMs", "int"), c("message", "longtext"), c("requestMessage", "text"), c("batchId", "varchar", { length: 96 }), c("batchSettled", "bool", { notNull: true, default: false }), c("firstDispatchedAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "createdAt"], ["hostId", "status"], ["batchId"], ["batchSettled", "batchId"], ["status", "createdAt"], ["status", "updatedAt"], ["updatedAt"]] },
-  { name: "user_host_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "hostId"]], indexes: [["hostId"]] },
-  { name: "user_tunnel_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("tunnelId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "tunnelId"]], indexes: [["tunnelId"]] },
-  { name: "user_forward_group_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("forwardGroupId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "forwardGroupId"]], indexes: [["forwardGroupId"]] },
+  { name: "agent_tokens", columns: [c("id", "id"), c("token", "text", { notNull: true }), c("discoveryRegistrationId", "varchar", { length: 64 }), c("firstOnlineAt", "epoch"), c("hostId", "idref"), c("description", "text"), c("registrationMode", "varchar", { length: 16, notNull: true, default: "single" }), c("maxRegistrations", "int", { notNull: true, default: 1 }), c("registrationExpiresAt", "epoch"), c("usedRegistrations", "int", { notNull: true, default: 0 }), c("isUsed", "bool", { notNull: true, default: false }), c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["token"], ["discoveryRegistrationId"]], indexes: [["userId"], ["userId", "sortOrder"]] },
+  { name: "tcping_stats", columns: [c("id", "id"), c("ruleId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("healthStatus", "varchar", { length: 16 }), c("healthPending", "bool", { notNull: true, default: false }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "recordedAt"], ["hostId", "recordedAt"], ["recordedAt", "ruleId"], ["recordedAt", "hostId"]] },
+  { name: "forward_tests", columns: [c("id", "id"), c("ruleId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("userId", "idref", { notNull: true }), c("status", "varchar", { length: 32, notNull: true, default: "pending" }), c("listenOk", "bool", { notNull: true, default: false }), c("targetReachable", "bool", { notNull: true, default: false }), c("forwardOk", "bool", { notNull: true, default: false }), c("latencyMs", "int"), c("message", "longtext"), c("requestMessage", "text"), c("batchId", "varchar", { length: 96 }), c("batchSettled", "bool", { notNull: true, default: false }), c("firstDispatchedAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "createdAt"], ["hostId", "status"], ["batchId"], ["batchSettled", "batchId"], ["status", "createdAt"], ["status", "updatedAt"], ["updatedAt"]] },
+  { name: "user_host_permissions", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "hostId"]], indexes: [["hostId"]] },
+  { name: "user_tunnel_permissions", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("tunnelId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "tunnelId"]], indexes: [["tunnelId"]] },
+  { name: "user_forward_group_permissions", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("forwardGroupId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "forwardGroupId"]], indexes: [["forwardGroupId"]] },
   { name: "system_settings", columns: [c("key", "varchar", { length: 191, notNull: true }), c("value", "longtext"), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["key"]] },
-  { name: "payment_orders", columns: [c("id", "id"), c("outTradeNo", "text", { notNull: true }), c("userId", "int", { notNull: true }), c("provider", "varchar", { length: 32, notNull: true }), c("paymentType", "varchar", { length: 32, notNull: true }), c("status", "varchar", { length: 32, notNull: true, default: "pending" }), c("subject", "text", { notNull: true }), c("amountCents", "bigint", { notNull: true }), c("baseAmountCents", "bigint", { notNull: true, default: 0 }), c("feeAmountCents", "bigint", { notNull: true, default: 0 }), c("currency", "varchar", { length: 16, notNull: true, default: "CNY" }), c("tradeNo", "text"), c("payUrl", "text"), c("qrCode", "text"), c("orderType", "varchar", { length: 32, notNull: true, default: "balance" }), c("planId", "int"), c("subscriptionId", "int"), c("planQuantity", "int", { notNull: true, default: 1 }), c("planDurationDays", "int"), c("discountCodeId", "int"), c("discountConsumed", "bool", { notNull: true, default: false }), c("stockReserved", "bool", { notNull: true, default: false }), c("discountAmountCents", "bigint", { notNull: true, default: 0 }), c("clientIp", "text"), c("rawNotify", "text"), c("merchantIdentity", "text"), c("failureReason", "text"), c("lastPaymentCheckAt", "epoch"), c("adminDismissedAt", "epoch"), c("expiresAt", "epoch"), c("paidAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["outTradeNo"]], indexes: [["userId", "createdAt"], ["status", "createdAt"], ["status", "lastPaymentCheckAt"], ["status", "expiresAt"]] },
+  { name: "payment_orders", columns: [c("id", "id"), c("outTradeNo", "text", { notNull: true }), c("userId", "idref", { notNull: true }), c("provider", "varchar", { length: 32, notNull: true }), c("paymentType", "varchar", { length: 32, notNull: true }), c("status", "varchar", { length: 32, notNull: true, default: "pending" }), c("subject", "text", { notNull: true }), c("amountCents", "bigint", { notNull: true }), c("baseAmountCents", "bigint", { notNull: true, default: 0 }), c("feeAmountCents", "bigint", { notNull: true, default: 0 }), c("currency", "varchar", { length: 16, notNull: true, default: "CNY" }), c("tradeNo", "text"), c("payUrl", "text"), c("qrCode", "text"), c("orderType", "varchar", { length: 32, notNull: true, default: "balance" }), c("planId", "idref"), c("subscriptionId", "idref"), c("planQuantity", "int", { notNull: true, default: 1 }), c("planDurationDays", "int"), c("discountCodeId", "idref"), c("discountConsumed", "bool", { notNull: true, default: false }), c("stockReserved", "bool", { notNull: true, default: false }), c("discountAmountCents", "bigint", { notNull: true, default: 0 }), c("clientIp", "text"), c("rawNotify", "text"), c("merchantIdentity", "text"), c("failureReason", "text"), c("lastPaymentCheckAt", "epoch"), c("adminDismissedAt", "epoch"), c("expiresAt", "epoch"), c("paidAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["outTradeNo"]], indexes: [["userId", "createdAt"], ["status", "createdAt"], ["status", "lastPaymentCheckAt"], ["status", "expiresAt"]] },
   { name: "subscription_plans", columns: [c("id", "id"), c("name", "text", { notNull: true }), c("description", "text"), c("cyclePrices", "text"), c("stockLimit", "int", { notNull: true, default: 0 }), c("stockUsed", "int", { notNull: true, default: 0 }), c("priceCents", "bigint", { notNull: true, default: 0 }), c("currency", "varchar", { length: 16, notNull: true, default: "CNY" }), c("durationDays", "int", { notNull: true, default: 30 }), c("portCount", "int", { notNull: true, default: 20 }), c("trafficLimit", "bigint", { notNull: true, default: 0 }), c("trafficMode", "varchar", { length: 16, notNull: true, default: "both" }), c("rateLimitMbps", "int", { notNull: true, default: 0 }), c("maxRules", "int", { notNull: true, default: 20 }), c("maxConnections", "int", { notNull: true, default: 2000 }), c("maxIPs", "int", { notNull: true, default: 10 }), c("isActive", "bool", { notNull: true, default: true }), c("isStoreVisible", "bool", { notNull: true, default: true }), c("sortOrder", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })] },
-  { name: "subscription_plan_hosts", columns: [c("id", "id"), c("planId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["planId", "hostId"]] },
-  { name: "subscription_plan_tunnels", columns: [c("id", "id"), c("planId", "int", { notNull: true }), c("tunnelId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["planId", "tunnelId"]] },
-  { name: "subscription_plan_forward_groups", columns: [c("id", "id"), c("planId", "int", { notNull: true }), c("forwardGroupId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["planId", "forwardGroupId"]], indexes: [["forwardGroupId"]] },
-  { name: "subscription_plan_traffic_addons", columns: [c("id", "id"), c("planId", "int", { notNull: true }), c("trafficBytes", "bigint", { notNull: true, default: 0 }), c("priceCents", "bigint", { notNull: true, default: 0 }), c("isActive", "bool", { notNull: true, default: true }), c("sortOrder", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["planId", "isActive"], ["planId", "sortOrder"]] },
-  { name: "user_subscriptions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("planId", "int", { notNull: true }), c("status", "varchar", { length: 32, notNull: true, default: "active" }), c("source", "varchar", { length: 32, notNull: true, default: "admin" }), c("allowSelfRenew", "bool", { notNull: true, default: false }), c("paymentOrderNo", "text"), c("planSnapshot", "text"), c("portRangeStart", "int"), c("portRangeEnd", "int"), c("nextTrafficResetAt", "epoch"), c("lastTrafficResetAt", "epoch"), c("userDismissedAt", "epoch"), c("adminDismissedAt", "epoch"), c("startedAt", "epoch", { notNull: true, default: "now" }), c("expiresAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "status", "expiresAt"], ["planId"], ["paymentOrderNo"]] },
-  { name: "user_traffic_addons", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("subscriptionId", "int", { notNull: true }), c("planId", "int", { notNull: true }), c("addonId", "int"), c("trafficBytes", "bigint", { notNull: true, default: 0 }), c("priceCents", "bigint", { notNull: true, default: 0 }), c("source", "varchar", { length: 32, notNull: true, default: "user" }), c("status", "varchar", { length: 32, notNull: true, default: "active" }), c("operatorUserId", "int"), c("description", "text"), c("cycleResetAt", "epoch"), c("expiresAt", "epoch"), c("expiredAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "status", "expiresAt"], ["subscriptionId", "status"], ["addonId"]] },
-  { name: "balance_transactions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("type", "varchar", { length: 32, notNull: true }), c("amountCents", "bigint", { notNull: true }), c("balanceAfterCents", "bigint", { notNull: true }), c("description", "text"), c("operatorUserId", "int"), c("paymentOrderNo", "text"), c("redemptionCodeId", "int"), c("createdAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "createdAt"], ["paymentOrderNo"]] },
-  { name: "traffic_billing_configs", columns: [c("id", "id"), c("sortOrder", "int", { notNull: true, default: 0 }), c("name", "varchar", { length: 255, notNull: true, default: "" }), c("stockLimit", "int", { notNull: true, default: 0 }), c("maxRulesPerUser", "int", { notNull: true, default: 0 }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "int", { notNull: true }), c("enabled", "bool", { notNull: true, default: true }), c("requiresPermission", "bool", { notNull: true, default: false }), c("description", "text"), c("pricePerGbCents", "bigint", { notNull: true, default: 0 }), c("pricePerGbMilliCents", "bigint", { notNull: true, default: 0 }), c("multiplier", "int", { notNull: true, default: 100 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["resourceType", "resourceId"]], indexes: [["enabled"], ["requiresPermission"]] },
-  { name: "traffic_billing_records", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("ruleId", "int", { notNull: true }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "int", { notNull: true }), c("bytes", "bigint", { notNull: true, default: 0 }), c("billedGb", "int", { notNull: true, default: 0 }), c("pricePerGbCents", "bigint", { notNull: true, default: 0 }), c("pricePerGbMilliCents", "bigint", { notNull: true, default: 0 }), c("multiplier", "int", { notNull: true, default: 100 }), c("amountCents", "bigint", { notNull: true, default: 0 }), c("balanceAfterCents", "bigint", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "createdAt"], ["resourceType", "resourceId", "createdAt"], ["ruleId", "createdAt"]] },
-  { name: "traffic_billing_usage", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "int", { notNull: true }), c("totalBytes", "bigint", { notNull: true, default: 0 }), c("billedGb", "int", { notNull: true, default: 0 }), c("pendingMilliCents", "bigint", { notNull: true, default: 0 }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "resourceType", "resourceId"]], indexes: [["resourceType", "resourceId"]] },
-  { name: "traffic_billing_rule_usage", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("ruleId", "int", { notNull: true }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "int", { notNull: true }), c("totalBytes", "bigint", { notNull: true, default: 0 }), c("billedGb", "int", { notNull: true, default: 0 }), c("pendingMilliCents", "bigint", { notNull: true, default: 0 }), c("settled", "bool", { notNull: true, default: false }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["ruleId", "resourceType", "resourceId"]], indexes: [["userId", "resourceType", "resourceId"], ["resourceType", "resourceId"]] },
-  { name: "user_traffic_billing_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "resourceType", "resourceId"]], indexes: [["userId"], ["resourceType", "resourceId"]] },
-  { name: "redemption_codes", columns: [c("id", "id"), c("code", "text", { notNull: true }), c("type", "varchar", { length: 32, notNull: true }), c("planId", "int"), c("durationDays", "int"), c("amountCents", "bigint", { notNull: true, default: 0 }), c("startsAt", "epoch"), c("expiresAt", "epoch"), c("isActive", "bool", { notNull: true, default: true }), c("usedByUserId", "int"), c("usedAt", "epoch"), c("createdByUserId", "int"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["code"]], indexes: [["isActive", "startsAt", "expiresAt", "usedAt"]] },
-  { name: "discount_codes", columns: [c("id", "id"), c("code", "text", { notNull: true }), c("discountType", "varchar", { length: 32, notNull: true }), c("discountValue", "int", { notNull: true }), c("maxUses", "int", { notNull: true, default: 0 }), c("usedCount", "int", { notNull: true, default: 0 }), c("startsAt", "epoch"), c("expiresAt", "epoch"), c("isActive", "bool", { notNull: true, default: true }), c("createdByUserId", "int"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["code"]], indexes: [["isActive", "startsAt", "expiresAt", "usedCount"]] },
-  { name: "discount_code_plans", columns: [c("id", "id"), c("discountCodeId", "int", { notNull: true }), c("planId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["discountCodeId", "planId"]], indexes: [["planId"]] },
-  { name: "announcements", columns: [c("id", "id"), c("title", "text", { notNull: true }), c("content", "text", { notNull: true }), c("type", "varchar", { length: 32, notNull: true, default: "normal" }), c("targetVersion", "text"), c("isActive", "bool", { notNull: true, default: true }), c("startsAt", "epoch"), c("expiresAt", "epoch"), c("createdByUserId", "int"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["type", "isActive", "updatedAt"], ["type", "targetVersion", "isActive"]] },
-  { name: "announcement_reads", columns: [c("id", "id"), c("announcementId", "int", { notNull: true }), c("userId", "int", { notNull: true }), c("dismissedAt", "epoch", { notNull: true, default: "now" })], unique: [["announcementId", "userId"]], indexes: [["userId", "announcementId"]] },
+  { name: "subscription_plan_hosts", columns: [c("id", "id"), c("planId", "idref", { notNull: true }), c("hostId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["planId", "hostId"]] },
+  { name: "subscription_plan_tunnels", columns: [c("id", "id"), c("planId", "idref", { notNull: true }), c("tunnelId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["planId", "tunnelId"]] },
+  { name: "subscription_plan_forward_groups", columns: [c("id", "id"), c("planId", "idref", { notNull: true }), c("forwardGroupId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["planId", "forwardGroupId"]], indexes: [["forwardGroupId"]] },
+  { name: "subscription_plan_traffic_addons", columns: [c("id", "id"), c("planId", "idref", { notNull: true }), c("trafficBytes", "bigint", { notNull: true, default: 0 }), c("priceCents", "bigint", { notNull: true, default: 0 }), c("isActive", "bool", { notNull: true, default: true }), c("sortOrder", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["planId", "isActive"], ["planId", "sortOrder"]] },
+  { name: "user_subscriptions", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("planId", "idref", { notNull: true }), c("status", "varchar", { length: 32, notNull: true, default: "active" }), c("source", "varchar", { length: 32, notNull: true, default: "admin" }), c("allowSelfRenew", "bool", { notNull: true, default: false }), c("paymentOrderNo", "text"), c("planSnapshot", "text"), c("portRangeStart", "int"), c("portRangeEnd", "int"), c("nextTrafficResetAt", "epoch"), c("lastTrafficResetAt", "epoch"), c("userDismissedAt", "epoch"), c("adminDismissedAt", "epoch"), c("startedAt", "epoch", { notNull: true, default: "now" }), c("expiresAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "status", "expiresAt"], ["planId"], ["paymentOrderNo"]] },
+  { name: "user_traffic_addons", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("subscriptionId", "idref", { notNull: true }), c("planId", "idref", { notNull: true }), c("addonId", "idref"), c("trafficBytes", "bigint", { notNull: true, default: 0 }), c("priceCents", "bigint", { notNull: true, default: 0 }), c("source", "varchar", { length: 32, notNull: true, default: "user" }), c("status", "varchar", { length: 32, notNull: true, default: "active" }), c("operatorUserId", "idref"), c("description", "text"), c("cycleResetAt", "epoch"), c("expiresAt", "epoch"), c("expiredAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "status", "expiresAt"], ["subscriptionId", "status"], ["addonId"]] },
+  { name: "balance_transactions", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("type", "varchar", { length: 32, notNull: true }), c("amountCents", "bigint", { notNull: true }), c("balanceAfterCents", "bigint", { notNull: true }), c("description", "text"), c("operatorUserId", "idref"), c("paymentOrderNo", "text"), c("redemptionCodeId", "idref"), c("createdAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "createdAt"], ["paymentOrderNo"]] },
+  { name: "traffic_billing_configs", columns: [c("id", "id"), c("sortOrder", "int", { notNull: true, default: 0 }), c("name", "varchar", { length: 255, notNull: true, default: "" }), c("stockLimit", "int", { notNull: true, default: 0 }), c("maxRulesPerUser", "int", { notNull: true, default: 0 }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "idref", { notNull: true }), c("enabled", "bool", { notNull: true, default: true }), c("requiresPermission", "bool", { notNull: true, default: false }), c("description", "text"), c("pricePerGbCents", "bigint", { notNull: true, default: 0 }), c("pricePerGbMilliCents", "bigint", { notNull: true, default: 0 }), c("multiplier", "int", { notNull: true, default: 100 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["resourceType", "resourceId"]], indexes: [["enabled"], ["requiresPermission"]] },
+  { name: "traffic_billing_records", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("ruleId", "idref", { notNull: true }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "idref", { notNull: true }), c("bytes", "bigint", { notNull: true, default: 0 }), c("billedGb", "int", { notNull: true, default: 0 }), c("pricePerGbCents", "bigint", { notNull: true, default: 0 }), c("pricePerGbMilliCents", "bigint", { notNull: true, default: 0 }), c("multiplier", "int", { notNull: true, default: 100 }), c("amountCents", "bigint", { notNull: true, default: 0 }), c("balanceAfterCents", "bigint", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" })], indexes: [["userId", "createdAt"], ["resourceType", "resourceId", "createdAt"], ["ruleId", "createdAt"]] },
+  { name: "traffic_billing_usage", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "idref", { notNull: true }), c("totalBytes", "bigint", { notNull: true, default: 0 }), c("billedGb", "int", { notNull: true, default: 0 }), c("pendingMilliCents", "bigint", { notNull: true, default: 0 }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "resourceType", "resourceId"]], indexes: [["resourceType", "resourceId"]] },
+  { name: "traffic_billing_rule_usage", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("ruleId", "idref", { notNull: true }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "idref", { notNull: true }), c("totalBytes", "bigint", { notNull: true, default: 0 }), c("billedGb", "int", { notNull: true, default: 0 }), c("pendingMilliCents", "bigint", { notNull: true, default: 0 }), c("settled", "bool", { notNull: true, default: false }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["ruleId", "resourceType", "resourceId"]], indexes: [["userId", "resourceType", "resourceId"], ["resourceType", "resourceId"]] },
+  { name: "user_traffic_billing_permissions", columns: [c("id", "id"), c("userId", "idref", { notNull: true }), c("resourceType", "varchar", { length: 16, notNull: true }), c("resourceId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "resourceType", "resourceId"]], indexes: [["userId"], ["resourceType", "resourceId"]] },
+  { name: "redemption_codes", columns: [c("id", "id"), c("code", "text", { notNull: true }), c("type", "varchar", { length: 32, notNull: true }), c("planId", "idref"), c("durationDays", "int"), c("amountCents", "bigint", { notNull: true, default: 0 }), c("startsAt", "epoch"), c("expiresAt", "epoch"), c("isActive", "bool", { notNull: true, default: true }), c("usedByUserId", "idref"), c("usedAt", "epoch"), c("createdByUserId", "idref"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["code"]], indexes: [["isActive", "startsAt", "expiresAt", "usedAt"]] },
+  { name: "discount_codes", columns: [c("id", "id"), c("code", "text", { notNull: true }), c("discountType", "varchar", { length: 32, notNull: true }), c("discountValue", "int", { notNull: true }), c("maxUses", "int", { notNull: true, default: 0 }), c("usedCount", "int", { notNull: true, default: 0 }), c("startsAt", "epoch"), c("expiresAt", "epoch"), c("isActive", "bool", { notNull: true, default: true }), c("createdByUserId", "idref"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["code"]], indexes: [["isActive", "startsAt", "expiresAt", "usedCount"]] },
+  { name: "discount_code_plans", columns: [c("id", "id"), c("discountCodeId", "idref", { notNull: true }), c("planId", "idref", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["discountCodeId", "planId"]], indexes: [["planId"]] },
+  { name: "announcements", columns: [c("id", "id"), c("title", "text", { notNull: true }), c("content", "text", { notNull: true }), c("type", "varchar", { length: 32, notNull: true, default: "normal" }), c("targetVersion", "text"), c("isActive", "bool", { notNull: true, default: true }), c("startsAt", "epoch"), c("expiresAt", "epoch"), c("createdByUserId", "idref"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["type", "isActive", "updatedAt"], ["type", "targetVersion", "isActive"]] },
+  { name: "announcement_reads", columns: [c("id", "id"), c("announcementId", "idref", { notNull: true }), c("userId", "idref", { notNull: true }), c("dismissedAt", "epoch", { notNull: true, default: "now" })], unique: [["announcementId", "userId"]], indexes: [["userId", "announcementId"]] },
   { name: "plugins", columns: [c("id", "id"), c("pluginId", "varchar", { length: 128, notNull: true }), c("name", "text", { notNull: true }), c("version", "varchar", { length: 64, notNull: true, default: "0.0.0" }), c("description", "text"), c("author", "text"), c("homepage", "text"), c("repository", "text"), c("sourceType", "varchar", { length: 32, notNull: true, default: "github" }), c("sourceUrl", "text"), c("branch", "varchar", { length: 128 }), c("manifestPath", "text"), c("manifestJson", "text", { notNull: true }), c("permissionsJson", "text"), c("extensionPointsJson", "text"), c("status", "varchar", { length: 32, notNull: true, default: "disabled" }), c("trusted", "bool", { notNull: true, default: false }), c("installedAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" }), c("lastCheckedAt", "epoch"), c("latestVersion", "varchar", { length: 64 }), c("lastError", "text")], unique: [["pluginId"]], indexes: [["status"], ["sourceType"]] },
   { name: "plugin_store_sources", columns: [c("id", "id"), c("name", "text", { notNull: true }), c("repository", "text", { notNull: true }), c("branch", "varchar", { length: 128, notNull: true, default: "main" }), c("catalogPath", "text", { notNull: true, default: "forwardx-store.json" }), c("itemsJson", "text"), c("lastSyncedAt", "epoch"), c("lastError", "text"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["repository", "branch", "catalogPath"]], indexes: [["updatedAt"]] },
-  { name: "plugin_assets", columns: [c("id", "id"), c("pluginId", "varchar", { length: 128, notNull: true }), c("path", "text", { notNull: true }), c("contentType", "varchar", { length: 128 }), c("size", "int", { notNull: true, default: 0 }), c("sha256", "varchar", { length: 64 }), c("content", "text"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["pluginId", "path"]], indexes: [["pluginId"]] },
-  { name: "plugin_agent_states", columns: [c("id", "id"), c("pluginId", "varchar", { length: 128, notNull: true }), c("resourceViewId", "varchar", { length: 128, notNull: true }), c("hostId", "int", { notNull: true }), c("pluginVersion", "varchar", { length: 64 }), c("actionId", "varchar", { length: 128 }), c("groupId", "varchar", { length: 64 }), c("taskId", "varchar", { length: 64 }), c("status", "varchar", { length: 32, notNull: true, default: "idle" }), c("dataJson", "text"), c("output", "text"), c("error", "text"), c("startedAt", "epoch"), c("finishedAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["pluginId", "resourceViewId", "hostId"]], indexes: [["hostId"], ["pluginId", "resourceViewId"], ["groupId"]] },
-  { name: "config_audit_events", columns: [c("id", "id"), c("resourceType", "varchar", { length: 32, notNull: true }), c("resourceId", "int", { notNull: true }), c("hostId", "int"), c("action", "varchar", { length: 32, notNull: true }), c("source", "varchar", { length: 64, notNull: true, default: "system" }), c("actorUserId", "int"), c("actorName", "text"), c("requestId", "varchar", { length: 64 }), c("requestPath", "text"), c("beforeJson", "text"), c("afterJson", "text"), c("diffJson", "text"), c("configHash", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], indexes: [["resourceType", "resourceId", "id"], ["hostId", "id"], ["actorUserId", "id"]] },
+  { name: "plugin_assets", columns: [c("id", "id"), c("pluginId", "varchar", { length: 128, notNull: true }), c("path", "text", { notNull: true }), c("contentType", "varchar", { length: 128 }), c("size", "bigint", { notNull: true, default: 0 }), c("sha256", "varchar", { length: 64 }), c("content", "text"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["pluginId", "path"]], indexes: [["pluginId"]] },
+  { name: "plugin_agent_states", columns: [c("id", "id"), c("pluginId", "varchar", { length: 128, notNull: true }), c("resourceViewId", "varchar", { length: 128, notNull: true }), c("hostId", "idref", { notNull: true }), c("pluginVersion", "varchar", { length: 64 }), c("actionId", "varchar", { length: 128 }), c("groupId", "varchar", { length: 64 }), c("taskId", "varchar", { length: 64 }), c("status", "varchar", { length: 32, notNull: true, default: "idle" }), c("dataJson", "text"), c("output", "text"), c("error", "text"), c("startedAt", "epoch"), c("finishedAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["pluginId", "resourceViewId", "hostId"]], indexes: [["hostId"], ["pluginId", "resourceViewId"], ["groupId"]] },
+  { name: "config_audit_events", columns: [c("id", "id"), c("resourceType", "varchar", { length: 32, notNull: true }), c("resourceId", "idref", { notNull: true }), c("hostId", "idref"), c("action", "varchar", { length: 32, notNull: true }), c("source", "varchar", { length: 64, notNull: true, default: "system" }), c("actorUserId", "idref"), c("actorName", "text"), c("requestId", "varchar", { length: 64 }), c("requestPath", "text"), c("beforeJson", "text"), c("afterJson", "text"), c("diffJson", "text"), c("configHash", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], indexes: [["resourceType", "resourceId", "id"], ["hostId", "id"], ["actorUserId", "id"]] },
 ];
 
 // Date-range reporting also needs time-leading indexes for the admin "all
@@ -680,7 +680,7 @@ function defaultSql(kind: SchemaKind, value: ColumnDef["default"], columnType?: 
   if (kind === "mysql" && (columnType === "text" || columnType === "longtext")) return "";
   if (value === "now") {
     if (kind === "mysql") return " DEFAULT (UNIX_TIMESTAMP())";
-    if (kind === "postgresql") return " DEFAULT (EXTRACT(EPOCH FROM NOW())::INT)";
+    if (kind === "postgresql") return " DEFAULT (EXTRACT(EPOCH FROM NOW())::BIGINT)";
     return " DEFAULT (unixepoch())";
   }
   if (typeof value === "boolean") {
@@ -706,20 +706,22 @@ function columnSql(kind: SchemaKind, column: ColumnDef, forAlter = false) {
         longtext: "TEXT",
         varchar: `VARCHAR(${column.length || 191})`,
         int: "INTEGER",
+        idref: "BIGINT",
         bigint: "BIGINT",
         real: "DOUBLE PRECISION",
         bool: "BOOLEAN",
-        epoch: "INTEGER",
+        epoch: "BIGINT",
       } as Record<ColumnType, string>)[column.type]
     : ({
       text: "TEXT",
       longtext: "LONGTEXT",
       varchar: `VARCHAR(${column.length || 191})`,
       int: "INT",
+      idref: "BIGINT UNSIGNED",
       bigint: "BIGINT",
       real: "DOUBLE",
       bool: "BOOLEAN",
-      epoch: "INT",
+      epoch: "BIGINT",
     } as Record<ColumnType, string>)[column.type];
   return `${name} ${type}${column.notNull ? " NOT NULL" : ""}${defaultSql(kind, column.default, column.type)}`;
 }
@@ -781,6 +783,7 @@ async function ensureMysqlSchema(pool: Pool) {
     const existingColumns = new Map((columnResult![0] as Array<{ Field: string; Type: string }>).map(row => [row.Field, row.Type]));
     const indexResult = await mysqlSchemaQuery(pool, `SHOW INDEX FROM ${quote("mysql", table.name)}`, `operation=inspect-indexes table=${table.name}`);
     const existingIndexes = new Set((indexResult![0] as Array<{ Key_name: string }>).map(row => row.Key_name));
+    const widenDefinitions: string[] = [];
     for (const column of table.columns) {
       if (column.type === "id") continue;
       if (!existingColumns.has(column.name)) {
@@ -788,14 +791,24 @@ async function ensureMysqlSchema(pool: Pool) {
           `operation=add-column table=${table.name} column=${column.name}`, "ER_DUP_FIELDNAME");
         addedColumns++;
       }
-      // Existing LONGTEXT columns need no ALTER on every startup. In
-      // particular, avoid taking needless metadata locks on busy old tables.
-      if (column.type === "longtext" && existingColumns.has(column.name) && existingColumns.get(column.name)?.toLowerCase() !== "longtext") {
-        const definition = columnSql("mysql", column, true);
-        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} MODIFY COLUMN ${definition}${column.notNull ? "" : " NULL"}`,
-          `operation=widen-column table=${table.name} column=${column.name}`);
+      // Existing LONGTEXT, BIGINT and epoch columns need no ALTER on every
+      // startup. In particular, avoid taking needless metadata locks on busy
+      // old tables. All widened columns of a table share one ALTER so the
+      // table is rebuilt at most once.
+      const existingType = existingColumns.get(column.name)?.toLowerCase() || "";
+      const narrowInteger = /^(tinyint|smallint|mediumint|int|integer)(\(|\s|$)/.test(existingType);
+      const numericSqlType = /^(tinyint|smallint|mediumint|int|integer|bigint)(\(|\s|$)/.test(existingType);
+      const widen = (column.type === "longtext" && existingColumns.has(column.name) && existingType !== "longtext")
+        || ((column.type === "bigint" || column.type === "epoch") && narrowInteger)
+        || (column.type === "idref" && numericSqlType && !/^bigint(\(\d+\))? unsigned$/.test(existingType));
+      if (widen) {
+        widenDefinitions.push(`MODIFY COLUMN ${columnSql("mysql", column, true)}${column.notNull ? "" : " NULL"}`);
         widenedColumns++;
       }
+    }
+    if (widenDefinitions.length > 0) {
+      await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} ${widenDefinitions.join(", ")}`,
+        `operation=widen-columns table=${table.name}`);
     }
     for (const cols of [...(table.indexes || []), ...(table.unique || [])]) {
       const uniquePrefix = (table.unique || []).some((u) => u.join("|") === cols.join("|")) ? "uniq" : "idx";
@@ -840,16 +853,21 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
   // case-sensitive names. Inspect once instead of using duplicate-column
   // exceptions as a normal startup path (roughly a thousand failed ALTERs).
   const names = tables.map(table => table.name);
-  const readColumns = async (tableNames: string[]) => (await pool.query<{ table_name: string; column_name: string }>(
-    `SELECT t.table_name, a.attname AS column_name
+  const readColumns = async (tableNames: string[]) => (await pool.query<{ table_name: string; column_name: string; data_type?: string }>(
+    `SELECT t.table_name, a.attname AS column_name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type
      FROM unnest($1::text[]) AS t(table_name)
      JOIN pg_catalog.pg_attribute a ON a.attrelid = pg_catalog.to_regclass(pg_catalog.quote_ident(t.table_name))
      WHERE a.attnum > 0 AND NOT a.attisdropped`, [tableNames],
   )).rows;
   const existingColumns = new Map<string, Set<string>>();
+  const existingTypes = new Map<string, Map<string, string>>();
   for (const row of await readColumns(names)) {
     if (!existingColumns.has(row.table_name)) existingColumns.set(row.table_name, new Set());
     existingColumns.get(row.table_name)!.add(row.column_name);
+    if (row.data_type) {
+      if (!existingTypes.has(row.table_name)) existingTypes.set(row.table_name, new Map());
+      existingTypes.get(row.table_name)!.set(row.column_name, row.data_type.toLowerCase());
+    }
   }
   const existingIndexes = new Map<string, Set<string>>();
   const indexes = await pool.query<{ table_name: string; index_name: string }>(
@@ -862,7 +880,7 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
     if (!existingIndexes.has(row.table_name)) existingIndexes.set(row.table_name, new Set());
     existingIndexes.get(row.table_name)!.add(row.index_name);
   }
-  let addedTables = 0, addedColumns = 0, addedIndexes = 0;
+  let addedTables = 0, addedColumns = 0, addedIndexes = 0, widenedColumns = 0;
   for (const table of tables) {
     if (!existingColumns.has(table.name)) {
       const columns = table.columns.map((column) => columnSql("postgresql", column)).filter(Boolean);
@@ -872,13 +890,32 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
       existingColumns.set(table.name, new Set((await readColumns([table.name])).map(row => row.column_name)));
       addedTables++;
     }
+    const widenClauses: string[] = [];
+    const defaultClauses: string[] = [];
     for (const column of table.columns) {
-      if (column.type === "id" || existingColumns.get(table.name)!.has(column.name)) continue;
-      // IF NOT EXISTS handles a concurrent upgrade; permission, lock, data and
-      // storage failures must abort initialization instead of being swallowed.
-      await pool.query(`ALTER TABLE ${quote("postgresql", table.name)} ADD COLUMN IF NOT EXISTS ${columnSql("postgresql", column, true)}`);
-      existingColumns.get(table.name)!.add(column.name);
-      addedColumns++;
+      if (column.type === "id") continue;
+      if (!existingColumns.get(table.name)!.has(column.name)) {
+        // IF NOT EXISTS handles a concurrent upgrade; permission, lock, data and
+        // storage failures must abort initialization instead of being swallowed.
+        await pool.query(`ALTER TABLE ${quote("postgresql", table.name)} ADD COLUMN IF NOT EXISTS ${columnSql("postgresql", column, true)}`);
+        existingColumns.get(table.name)!.add(column.name);
+        addedColumns++;
+      }
+      const existingType = existingTypes.get(table.name)?.get(column.name) || "";
+      if ((column.type === "bigint" || column.type === "epoch" || column.type === "idref") && /^(smallint|integer|int|int2|int4)$/.test(existingType)) {
+        widenClauses.push(`ALTER COLUMN ${quote("postgresql", column.name)} TYPE BIGINT`);
+        if (column.type === "epoch" && column.default === "now") {
+          defaultClauses.push(`ALTER COLUMN ${quote("postgresql", column.name)} SET DEFAULT (EXTRACT(EPOCH FROM NOW())::BIGINT)`);
+        }
+        existingTypes.get(table.name)!.set(column.name, "bigint");
+        widenedColumns++;
+      }
+    }
+    if (widenClauses.length > 0) {
+      await pool.query(`ALTER TABLE ${quote("postgresql", table.name)} ${widenClauses.join(", ")}`);
+    }
+    for (const clause of defaultClauses) {
+      await pool.query(`ALTER TABLE ${quote("postgresql", table.name)} ${clause}`);
     }
     for (const [prefix, groups] of [["idx", table.indexes || []], ["uniq", table.unique || []]] as const) {
       for (const cols of groups) {
@@ -889,11 +926,11 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
       }
     }
   }
-  if (addedTables || addedColumns || addedIndexes) {
-    console.info(`[DatabaseSchema] PostgreSQL schema updated tables=${addedTables} columns=${addedColumns} indexes=${addedIndexes}`);
+  if (addedTables || addedColumns || addedIndexes || widenedColumns) {
+    console.info(`[DatabaseSchema] PostgreSQL schema updated tables=${addedTables} columns=${addedColumns} indexes=${addedIndexes} widened=${widenedColumns}`);
   }
   if (seedSettings.length) {
-    const values = seedSettings.map((_, index) => `($${index * 2 + 1}, $${index * 2 + 2}, EXTRACT(EPOCH FROM NOW())::INT)`).join(", ");
+    const values = seedSettings.map((_, index) => `($${index * 2 + 1}, $${index * 2 + 2}, EXTRACT(EPOCH FROM NOW())::BIGINT)`).join(", ");
     await pool.query(
       `INSERT INTO system_settings ("key", value, "updatedAt") VALUES ${values} ON CONFLICT ("key") DO NOTHING`,
       seedSettings.flatMap(([key, value]) => [key, value]),
@@ -904,7 +941,7 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
     ["affiliateEnabled", affiliateEnabledFromLegacySidebar(sidebarRows.rows[0]?.value)],
     ["supportTicketsEnabled", supportTicketsEnabledFromLegacySidebar(sidebarRows.rows[0]?.value)],
   ]) await pool.query(
-    'INSERT INTO system_settings ("key", value, "updatedAt") VALUES ($1, $2, EXTRACT(EPOCH FROM NOW())::INT) ON CONFLICT ("key") DO NOTHING',
+    'INSERT INTO system_settings ("key", value, "updatedAt") VALUES ($1, $2, EXTRACT(EPOCH FROM NOW())::BIGINT) ON CONFLICT ("key") DO NOTHING',
     [key, value],
   );
   await backfillPostgresqlLastAutoTrafficReset(pool);
